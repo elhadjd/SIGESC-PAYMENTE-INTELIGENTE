@@ -49,10 +49,18 @@ class DocumentQueue:
         return self._client
 
     def enqueue(self, message: QueueMessage) -> str:
-        message_id = str(uuid.uuid4())
+        return self.enqueue_with_id(message, message_id=str(uuid.uuid4()))
+
+    def enqueue_with_id(self, message: QueueMessage, *, message_id: str) -> str:
+        """Enqueue using a stable message_id (outbox event id) for dedupe identity."""
         payload = {"message_id": message_id, **asdict(message)}
         self.client.lpush(self.queue_key, json.dumps(payload))
-        logger.info("Enqueued job %s for document %s", message.job_id, message.document_id)
+        logger.info(
+            "Enqueued job %s for document %s (message_id=%s)",
+            message.job_id,
+            message.document_id,
+            message_id,
+        )
         return message_id
 
     def dequeue(self, timeout: int = 5) -> dict[str, Any] | None:

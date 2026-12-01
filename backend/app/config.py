@@ -39,6 +39,13 @@ class Settings(BaseSettings):
     job_max_retries: int = 3
     job_retry_backoff_seconds: int = 30
     job_visibility_timeout_seconds: int = 300
+    # Sprint A2.3 — transactional outbox dispatcher
+    outbox_batch_size: int = 20
+    outbox_lease_seconds: int = 30
+    outbox_max_attempts: int = 20
+    outbox_poll_interval_seconds: float = 1.0
+    outbox_backoff_base_seconds: int = 2
+    outbox_backoff_max_seconds: int = 300
 
     # Auth
     access_token_expire_minutes: int = 60
