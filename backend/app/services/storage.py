@@ -22,24 +22,43 @@ class StorageError(Exception):
     """Operational storage failure (not for client detail leakage)."""
 
 
+COMPLETE_MARKER = ".complete"
+LEASE_SUFFIX = ".lease"
+
+
 @dataclass
 class StagingFile:
     """Server-generated temporary file on the storage filesystem."""
 
     path: Path
     token: str
+    lease_path: Path
 
-    def cleanup(self) -> None:
-        """Best-effort removal of the staging file (never raises to callers)."""
+    def touch_lease(self) -> None:
+        """Refresh activity lease (not mtime-of-part alone)."""
         try:
-            if self.path.is_file():
-                self.path.unlink()
+            self.lease_path.parent.mkdir(parents=True, exist_ok=True)
+            self.lease_path.write_text("active\n", encoding="utf-8")
+            self.lease_path.chmod(0o600)
         except OSError as exc:
             logger.warning(
-                "staging_cleanup_failed token=%s error_type=%s",
+                "staging_lease_touch_failed token=%s error_type=%s",
                 self.token,
                 type(exc).__name__,
             )
+
+    def cleanup(self) -> None:
+        """Best-effort removal of the staging file + lease (never raises to callers)."""
+        for p in (self.path, self.lease_path):
+            try:
+                if p.is_file():
+                    p.unlink()
+            except OSError as exc:
+                logger.warning(
+                    "staging_cleanup_failed token=%s error_type=%s",
+                    self.token,
+                    type(exc).__name__,
+                )
 
 
 class StorageService:
@@ -64,19 +83,41 @@ class StorageService:
         return self._tenant_dir(tenant_id, document_id) / f"original{extension}"
 
     def create_staging(self) -> StagingFile:
-        """Create an empty staging file with a random server-side name."""
+        """Create an empty staging file with a random server-side name + activity lease."""
         token = uuid.uuid4().hex
         path = self.staging_root / f"up-{token}.part"
+        lease_path = self.staging_root / f"up-{token}.part{LEASE_SUFFIX}"
         path.touch(mode=0o600)
-        return StagingFile(path=path, token=token)
+        staging = StagingFile(path=path, token=token, lease_path=lease_path)
+        staging.touch_lease()
+        return staging
 
     async def write_staging_chunk(self, staging: StagingFile, chunk: bytes) -> None:
         async with aiofiles.open(staging.path, "ab") as fh:
             await fh.write(chunk)
+        staging.touch_lease()
 
     def write_staging_chunk_sync(self, staging: StagingFile, chunk: bytes) -> None:
         with staging.path.open("ab") as fh:
             fh.write(chunk)
+        staging.touch_lease()
+
+    @staticmethod
+    def complete_marker_path(document_dir: Path) -> Path:
+        return document_dir / COMPLETE_MARKER
+
+    def mark_document_complete(self, stored_path: str) -> None:
+        """Write activity/completion marker after DB commit (Sprint A2.2)."""
+        try:
+            doc_dir = Path(stored_path).parent
+            marker = self.complete_marker_path(doc_dir)
+            marker.write_text("ok\n", encoding="utf-8")
+            marker.chmod(0o600)
+        except OSError as exc:
+            logger.warning(
+                "complete_marker_failed error_type=%s",
+                type(exc).__name__,
+            )
 
     async def finalize_staging(
         self,
@@ -111,6 +152,12 @@ class StorageService:
                     os.close(dir_fd)
             except OSError:
                 pass
+            # Drop lease after successful move (part no longer in staging)
+            try:
+                if staging.lease_path.is_file():
+                    staging.lease_path.unlink()
+            except OSError:
+                pass
         except OSError as exc:
             logger.warning(
                 "finalize_failed token=%s error_type=%s",
@@ -136,6 +183,11 @@ class StorageService:
                 os.fsync(fh.fileno())
             os.replace(staging.path, dest)
             dest.chmod(0o600)
+            try:
+                if staging.lease_path.is_file():
+                    staging.lease_path.unlink()
+            except OSError:
+                pass
         except OSError as exc:
             raise StorageError("Failed to finalize uploaded file") from exc
         return str(dest)

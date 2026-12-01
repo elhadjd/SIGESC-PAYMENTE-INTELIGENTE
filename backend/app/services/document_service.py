@@ -225,6 +225,9 @@ class DocumentService:
             )
             self.db.commit()
             self.db.refresh(document)
+            # Marker used by storage reconciler to distinguish finalized docs
+            if stored_path:
+                self.storage.mark_document_complete(stored_path)
             return document, True
         except IntegrityError:
             self.db.rollback()
