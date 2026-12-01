@@ -1,0 +1,70 @@
+"""Document storage and metadata model."""
+
+from __future__ import annotations
+
+from datetime import datetime
+
+from sqlalchemy import (
+    BigInteger,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.database import Base
+from app.models.enums import DocumentStatus
+from app.models.mixins import TimestampMixin, UUIDPrimaryKeyMixin
+
+
+class Document(Base, UUIDPrimaryKeyMixin, TimestampMixin):
+    __tablename__ = "documents"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "sha256", name="uq_document_tenant_sha256"),
+    )
+
+    tenant_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    application_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("applications.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    external_reference: Mapped[str | None] = mapped_column(
+        String(255), nullable=True, index=True
+    )
+    idempotency_key: Mapped[str | None] = mapped_column(
+        String(128), nullable=True, index=True
+    )
+    original_filename: Mapped[str] = mapped_column(String(512), nullable=False)
+    stored_path: Mapped[str] = mapped_column(String(1024), nullable=False)
+    mime_type: Mapped[str] = mapped_column(String(128), nullable=False)
+    extension: Mapped[str] = mapped_column(String(16), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    page_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    perceptual_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    status: Mapped[str] = mapped_column(
+        String(32), default=DocumentStatus.RECEIVED.value, nullable=False, index=True
+    )
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    expected_amount: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    expected_currency: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    expected_beneficiary: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    expected_account: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    expected_reference: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    expected_date: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    processed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    application: Mapped[Application] = relationship(back_populates="documents")  # noqa: F821
+    analyses: Mapped[list[Analysis]] = relationship(  # noqa: F821
+        back_populates="document", cascade="all, delete-orphan"
+    )
+    processing_jobs: Mapped[list[ProcessingJob]] = relationship(  # noqa: F821
+        back_populates="document", cascade="all, delete-orphan"
+    )

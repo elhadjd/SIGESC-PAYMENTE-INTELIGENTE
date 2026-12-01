@@ -1,0 +1,164 @@
+# ZYVO Payment Intelligence — local / self-hosted stack
+# Default host ports avoid collisions with 80/443/3306/6379.
+
+name: zpi
+
+services:
+  db:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-zpiroot}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-zpi}
+      MYSQL_USER: ${MYSQL_USER:-zpi}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-zpi}
+    ports:
+      - "${ZPI_MYSQL_PORT:-3307}:3306"
+    volumes:
+      - zpi_mysql_data:/var/lib/mysql
+    networks:
+      - zpi_net
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-p${MYSQL_ROOT_PASSWORD:-zpiroot}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "${ZPI_DB_CPU_LIMIT:-1.0}"
+          memory: ${ZPI_DB_MEM_LIMIT:-1G}
+
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--port", "6379"]
+    ports:
+      - "${ZPI_REDIS_PORT:-6380}:6379"
+    volumes:
+      - zpi_redis_data:/data
+    networks:
+      - zpi_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          cpus: "${ZPI_REDIS_CPU_LIMIT:-0.5}"
+          memory: ${ZPI_REDIS_MEM_LIMIT:-256M}
+
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: mysql+pymysql://${MYSQL_USER:-zpi}:${MYSQL_PASSWORD:-zpi}@db:3306/${MYSQL_DATABASE:-zpi}?charset=utf8mb4
+      REDIS_URL: redis://redis:6379/0
+      STORAGE_ROOT: /var/lib/zpi/storage
+      APP_ENV: ${APP_ENV:-production}
+    ports:
+      - "${ZPI_API_PORT:-18100}:8100"
+    volumes:
+      - zpi_storage:/var/lib/zpi/storage
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - zpi_net
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8100/api/v1/health/live"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
+    deploy:
+      resources:
+        limits:
+          cpus: "${ZPI_API_CPU_LIMIT:-1.0}"
+          memory: ${ZPI_API_MEM_LIMIT:-1G}
+
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.worker
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: mysql+pymysql://${MYSQL_USER:-zpi}:${MYSQL_PASSWORD:-zpi}@db:3306/${MYSQL_DATABASE:-zpi}?charset=utf8mb4
+      REDIS_URL: redis://redis:6379/0
+      STORAGE_ROOT: /var/lib/zpi/storage
+      APP_ENV: ${APP_ENV:-production}
+    volumes:
+      - zpi_storage:/var/lib/zpi/storage
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_started
+    networks:
+      - zpi_net
+    deploy:
+      resources:
+        limits:
+          cpus: "${ZPI_WORKER_CPU_LIMIT:-1.5}"
+          memory: ${ZPI_WORKER_MEM_LIMIT:-2G}
+
+  migrate:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    profiles: ["tools"]
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: mysql+pymysql://${MYSQL_USER:-zpi}:${MYSQL_PASSWORD:-zpi}@db:3306/${MYSQL_DATABASE:-zpi}?charset=utf8mb4
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - zpi_net
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE: /api/v1
+    restart: unless-stopped
+    ports:
+      - "${ZPI_FRONTEND_PORT:-18080}:8080"
+    depends_on:
+      - api
+    networks:
+      - zpi_net
+    deploy:
+      resources:
+        limits:
+          cpus: "${ZPI_FRONTEND_CPU_LIMIT:-0.5}"
+          memory: ${ZPI_FRONTEND_MEM_LIMIT:-256M}
+
+networks:
+  zpi_net:
+    driver: bridge
+    name: zpi_net
+
+volumes:
+  zpi_mysql_data:
+    name: zpi_mysql_data
+  zpi_redis_data:
+    name: zpi_redis_data
+  zpi_storage:
+    name: zpi_storage
