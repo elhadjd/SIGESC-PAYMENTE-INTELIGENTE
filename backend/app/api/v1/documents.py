@@ -15,6 +15,7 @@ from fastapi import (
 )
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
+from starlette.requests import ClientDisconnect
 
 from app.database import get_db
 from app.models.analysis import Analysis
@@ -33,6 +34,7 @@ from app.services.document_service import (
     IdempotencyConflictError,
 )
 from app.services.storage import StorageService
+from app.services.upload_stream import stream_upload_to_staging
 
 router = APIRouter(prefix="/documents", tags=["documents"])
 
@@ -52,15 +54,25 @@ async def upload_document(
     ctx: AppContext = Depends(get_app_context),
     db: Session = Depends(get_db),
 ) -> DocumentAcceptedResponse:
-    """Accept a payment proof for async processing. Returns HTTP 202."""
-    content = await file.read()
-    service = DocumentService(db)
+    """Accept a payment proof for async processing. Returns HTTP 202.
+
+    Sprint A2.1: streams the body in chunks into a staging file with a hard
+    size cap — never ``await file.read()`` of the whole payload.
+    """
+    storage = StorageService()
+    streamed = None
     try:
+        streamed = await stream_upload_to_staging(
+            file,
+            storage,
+            content_length=request.headers.get("content-length"),
+        )
+        service = DocumentService(db, storage=storage)
         document, created = await service.accept_upload(
             tenant_id=ctx.tenant_id,
             application_id=ctx.application.id,
-            filename=file.filename or "upload.bin",
-            content=content,
+            filename=streamed.filename,
+            streamed=streamed,
             external_reference=external_reference,
             idempotency_key=idempotency_key or request.headers.get("Idempotency-Key"),
             expected_amount=expected_amount,
@@ -73,10 +85,22 @@ async def upload_document(
             actor_id=ctx.application.id,
             ip_address=request.client.host if request.client else None,
         )
+    except ClientDisconnect:
+        if streamed is not None:
+            streamed.cleanup()
+        raise
     except FileValidationError as exc:
+        if streamed is not None:
+            streamed.cleanup()
         raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except IdempotencyConflictError as exc:
+        if streamed is not None:
+            streamed.cleanup()
         raise HTTPException(status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except Exception:
+        if streamed is not None:
+            streamed.cleanup()
+        raise
 
     return DocumentAcceptedResponse(
         id=document.id,
@@ -205,7 +229,6 @@ def download_document_file(
 
     storage = StorageService()
     try:
-        # Validates path is under storage root
         storage.read(doc.stored_path)
     except FileNotFoundError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="File missing") from exc
