@@ -6,6 +6,7 @@ from datetime import datetime
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     DateTime,
     ForeignKey,
     Index,
@@ -31,6 +32,7 @@ class Document(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     - No UNIQUE on (tenant_id, sha256): the same file may be registered by
       different applications as independent documents.
     - Non-unique indexes on sha256 support antifraud lookups without sharing rows.
+    - duplicate_hash_in_tenant is the antifraud reuse flag (not error_message).
     """
 
     __tablename__ = "documents"
@@ -77,6 +79,10 @@ class Document(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         String(32), default=DocumentStatus.RECEIVED.value, nullable=False, index=True
     )
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Antifraud intake signal — independent of operational error_message (Sprint A1.1)
+    duplicate_hash_in_tenant: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False, server_default="0"
+    )
     expected_amount: Mapped[str | None] = mapped_column(String(64), nullable=True)
     expected_currency: Mapped[str | None] = mapped_column(String(8), nullable=True)
     expected_beneficiary: Mapped[str | None] = mapped_column(String(255), nullable=True)

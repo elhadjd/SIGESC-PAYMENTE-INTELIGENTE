@@ -87,10 +87,8 @@ class DocumentProcessor:
                 )
                 duplicate_ref = prior_field is not None
 
-            # Hash reuse in tenant (cross-app or prior upload) — antifraud signal only
-            duplicate_hash = bool(
-                document.error_message and "hash_reused_in_tenant" in document.error_message
-            )
+            # Hash reuse in tenant — dedicated column (Sprint A1.1); never error_message
+            duplicate_hash = bool(document.duplicate_hash_in_tenant)
             if not duplicate_hash:
                 other = (
                     self.db.query(Document.id)
@@ -102,6 +100,8 @@ class DocumentProcessor:
                     .first()
                 )
                 duplicate_hash = other is not None
+                if duplicate_hash:
+                    document.duplicate_hash_in_tenant = True
 
             expected = ExpectedPayment(
                 amount=document.expected_amount,

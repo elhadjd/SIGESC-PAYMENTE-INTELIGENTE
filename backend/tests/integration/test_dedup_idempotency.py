@@ -256,6 +256,8 @@ def test_hash_collision_response_does_not_leak_other_app(
 def test_antifraud_hash_reuse_does_not_expose_foreign_ids(
     client, tenant_admin, db, db_engine, queue, storage_root
 ):
+    from app.models.document import Document
+
     tenant, _ = tenant_admin
     _, key_a = _make_app(db, tenant.id, "fraud-a")
     _, key_b = _make_app(db, tenant.id, "fraud-b")
@@ -273,6 +275,19 @@ def test_antifraud_hash_reuse_does_not_expose_foreign_ids(
         files={"file": ("b.pdf", pdf, "application/pdf")},
     )
     id_b = r_b.json()["id"]
+
+    doc_b = db.get(Document, id_b)
+    assert doc_b is not None
+    assert doc_b.duplicate_hash_in_tenant is True
+    assert doc_b.error_message is None
+    assert "hash_reused" not in (doc_b.error_message or "")
+
+    detail_b_pre = client.get(f"/api/v1/documents/{id_b}", headers={"X-API-Key": key_b})
+    assert detail_b_pre.status_code == 200
+    # Internal antifraud column is not part of the consumer API contract
+    assert "duplicate_hash_in_tenant" not in detail_b_pre.json()
+    assert detail_b_pre.json().get("error_message") is None
+
     _process_queued(db_engine, queue)
 
     detail_b = client.get(f"/api/v1/documents/{id_b}", headers={"X-API-Key": key_b})
@@ -281,15 +296,59 @@ def test_antifraud_hash_reuse_does_not_expose_foreign_ids(
         f"/api/v1/analyses/{analysis_id}", headers={"X-API-Key": key_b}
     ).json()
 
+    assert analysis["financial_verification_status"] == "PENDING"
+
+    db.refresh(doc_b)
+    assert doc_b.duplicate_hash_in_tenant is True
+    assert doc_b.error_message is None
+
     blob = str(analysis)
     assert id_a not in blob
-    # Fraud alert may exist but must not name the other document
     for alert in analysis.get("fraud_alerts", []):
         assert id_a not in (alert.get("evidence") or "")
         assert id_a not in (alert.get("message") or "")
     for check in analysis.get("verification_checks", []):
         assert id_a not in (check.get("actual_value") or "")
         assert id_a not in (check.get("message") or "")
+
+
+def test_idempotency_key_with_pipe_in_metadata(client, application_with_key):
+    _, api_key = application_with_key
+    pdf = make_synthetic_pdf("pipe meta fingerprint")
+    r1 = client.post(
+        "/api/v1/documents",
+        headers={"X-API-Key": api_key},
+        files={"file": ("a.pdf", pdf, "application/pdf")},
+        data={
+            "idempotency_key": "pipe-key",
+            "external_reference": "foo|bar",
+            "expected_amount": "10.00",
+        },
+    )
+    r2 = client.post(
+        "/api/v1/documents",
+        headers={"X-API-Key": api_key},
+        files={"file": ("a.pdf", pdf, "application/pdf")},
+        data={
+            "idempotency_key": "pipe-key",
+            "external_reference": "foo|bar",
+            "expected_amount": "10.00",
+        },
+    )
+    assert r1.status_code == 202 and r2.status_code == 202
+    assert r1.json()["id"] == r2.json()["id"]
+
+    r3 = client.post(
+        "/api/v1/documents",
+        headers={"X-API-Key": api_key},
+        files={"file": ("a.pdf", pdf, "application/pdf")},
+        data={
+            "idempotency_key": "pipe-key",
+            "external_reference": "foo",
+            "expected_amount": "bar|10.00",
+        },
+    )
+    assert r3.status_code == 409
 
 
 def test_different_apps_do_not_share_idempotency_key(

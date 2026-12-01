@@ -19,8 +19,10 @@ Scoped to `(tenant_id, application_id, idempotency_key)`.
 - Different applications never share idempotent responses
 - Different tenants never share idempotent responses
 
-Content comparison uses SHA-256 of the file plus relevant request metadata
-(`external_reference`, `expected_*` fields). See `app/services/idempotency.py`.
+Content comparison uses a **canonical JSON fingerprint** (named fields,
+normalized values, `sort_keys=True`, compact separators, UTF-8) hashed with
+SHA-256. See `app/services/idempotency.py` (Sprint A1.1). Pipe characters and
+Unicode in metadata cannot create ambiguous collisions.
 
 ### 2. Document registration
 
@@ -31,8 +33,11 @@ storage paths). The same file bytes may be registered by SIGESC and HOTEL as
 ### 3. Antifraud hash reuse signal
 
 If the same SHA-256 already exists under another application in the tenant, the
-new document may carry a non-identifying flag (`hash_reused_in_tenant`) used by
-the worker to raise an antifraud indicator. That signal **must not** expose:
+new document sets the boolean column `duplicate_hash_in_tenant` (Sprint A1.1).
+This is **not** stored in `error_message` (reserved for operational failures).
+The flag is internal / worker-facing and is **not** exposed on the consumer
+document detail API. The worker may raise antifraud alerts on **this**
+document’s analysis without exposing:
 
 - the other document ID
 - the other application name
