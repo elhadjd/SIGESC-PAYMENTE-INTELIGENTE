@@ -135,10 +135,8 @@ class DocumentService:
             expected_account=expected_account,
             expected_reference=expected_reference,
             expected_date=expected_date,
-            # Non-identifying flag for worker antifraud — no foreign IDs
-            error_message=(
-                "hash_reused_in_tenant" if hash_seen_elsewhere else None
-            ),
+            # Antifraud flag only — no foreign IDs; not stored in error_message
+            duplicate_hash_in_tenant=hash_seen_elsewhere,
         )
 
         job = ProcessingJob(
@@ -179,7 +177,7 @@ class DocumentService:
                     "sha256_prefix": validated.sha256[:12],
                     "mime_type": validated.mime_type,
                     "size_bytes": validated.size_bytes,
-                    "hash_reused_in_tenant": hash_seen_elsewhere,
+                    "duplicate_hash_in_tenant": hash_seen_elsewhere,
                     "application_id": application_id,
                 },
             )

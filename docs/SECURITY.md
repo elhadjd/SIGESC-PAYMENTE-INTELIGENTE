@@ -20,10 +20,18 @@
 
 When content SHA-256 was already seen under another application in the tenant:
 
-- Intake may set internal flag `hash_reused_in_tenant` on the **new** document
+- Intake sets `documents.duplicate_hash_in_tenant = true` on the **new** document
+- This flag is **not** stored in `error_message` and is **not** returned on the
+  consumer `GET /documents/{id}` contract (reserved for internal/worker use;
+  consumer-visible antifraud remains analysis alerts for **their** document)
 - Worker may emit alert `IDENTICAL_FILE_HASH` with evidence limited to a truncated
   hash prefix of **this** document’s content
 - No foreign IDs, app names, or statuses are included
+
+## Idempotency fingerprint (Sprint A1.1)
+
+Fingerprints use canonical JSON with named fields (not `|` concatenation) so
+metadata values containing separators or Unicode cannot collide ambiguously.
 
 ## Authentication reminder
 
