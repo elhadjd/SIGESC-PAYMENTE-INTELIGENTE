@@ -1,12 +1,17 @@
 """Document processing orchestration used by the worker.
 
 Idempotent: if an analysis already exists for the document, skip re-analysis.
+
+Sprint A2.5: production workers must ``try_claim_job`` before ``process``.
+When ``job.status`` is already RUNNING (atomic claim), attempt is not
+re-incremented. Direct test callers may still pass PENDING/RETRYING.
 """
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.logging import get_logger
@@ -75,6 +80,8 @@ class DocumentProcessor:
             if job.status != JobStatus.SUCCEEDED.value:
                 job.status = JobStatus.SUCCEEDED.value
                 job.finished_at = datetime.now(UTC).replace(tzinfo=None)
+                job.locked_by = None
+                job.locked_at = None
                 self.db.commit()
             return existing
 
@@ -86,13 +93,25 @@ class DocumentProcessor:
             )
             job.status = JobStatus.SUCCEEDED.value
             job.finished_at = datetime.now(UTC).replace(tzinfo=None)
+            job.locked_by = None
+            job.locked_at = None
             self.db.commit()
             # Fabricate is not allowed; raise so worker acks without requeue
             raise ValueError(f"Document {document.id} terminal without analysis")
 
-        job.status = JobStatus.RUNNING.value
-        job.attempt += 1
-        job.started_at = datetime.now(UTC).replace(tzinfo=None)
+        now = datetime.now(UTC).replace(tzinfo=None)
+        if job.status == JobStatus.RUNNING.value:
+            # Already claimed atomically by the worker — do not bump attempt
+            if job.started_at is None:
+                job.started_at = now
+        elif job.status in (JobStatus.PENDING.value, JobStatus.RETRYING.value):
+            # Direct invocation (tests / single-process tools) without prior claim
+            job.status = JobStatus.RUNNING.value
+            job.attempt += 1
+            job.started_at = now
+        else:
+            raise ValueError(f"Job {job.id} not processable status={job.status}")
+
         document.status = DocumentStatus.PROCESSING.value
         self.db.commit()
 
@@ -324,7 +343,37 @@ class DocumentProcessor:
             job.status = JobStatus.SUCCEEDED.value
             job.finished_at = datetime.now(UTC).replace(tzinfo=None)
             job.last_error = None
-            self.db.commit()
+            job.locked_by = None
+            job.locked_at = None
+            try:
+                self.db.commit()
+            except IntegrityError:
+                # Concurrent analysis insert (uq_analysis_document) — reuse winner
+                self.db.rollback()
+                existing_analysis = (
+                    self.db.query(Analysis)
+                    .filter(Analysis.document_id == document.id)
+                    .first()
+                )
+                reloaded_job = self.db.get(ProcessingJob, job.id)
+                reloaded_doc = self.db.get(Document, document.id)
+                if existing_analysis is None or reloaded_job is None or reloaded_doc is None:
+                    raise
+                if reloaded_doc.status not in terminal_doc:
+                    reloaded_doc.status = final_status
+                    reloaded_doc.processed_at = datetime.now(UTC).replace(tzinfo=None)
+                reloaded_job.status = JobStatus.SUCCEEDED.value
+                reloaded_job.finished_at = datetime.now(UTC).replace(tzinfo=None)
+                reloaded_job.last_error = None
+                reloaded_job.locked_by = None
+                reloaded_job.locked_at = None
+                self.db.commit()
+                self.db.refresh(existing_analysis)
+                logger.info(
+                    "Reused concurrent analysis for document %s (IntegrityError)",
+                    document.id,
+                )
+                return existing_analysis
             self.db.refresh(analysis)
             logger.info(
                 "Processed document %s → %s (quality=%.2f risk=%.2f)",
@@ -345,6 +394,8 @@ class DocumentProcessor:
                 raise
             reloaded_job.last_error = str(exc)[:2000]
             reloaded_job.finished_at = datetime.now(UTC).replace(tzinfo=None)
+            reloaded_job.locked_by = None
+            reloaded_job.locked_at = None
             if reloaded_job.attempt >= reloaded_job.max_attempts:
                 reloaded_job.status = JobStatus.DEAD.value
                 reloaded_doc.status = DocumentStatus.FAILED.value

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -32,7 +33,12 @@ class QueueMessage:
 
 
 class DocumentQueue:
-    """Simple reliable queue using Redis LIST + processing set for recovery."""
+    """Reliable queue using Redis LIST + processing list.
+
+    Crash recovery is MySQL-authoritative (Sprint A2.5): ``recover_stale`` never
+    drains the entire processing list. Callers must classify each message via
+    ``decide`` using ProcessingJob leases.
+    """
 
     def __init__(self, settings: Settings | None = None, client: redis.Redis | None = None) -> None:
         self.settings = settings or get_settings()
@@ -80,17 +86,69 @@ class DocumentQueue:
         payload["attempt"] = int(payload.get("attempt", 0)) + 1
         self.client.lpush(self.queue_key, json.dumps(payload))
 
-    def recover_stale(self) -> int:
-        """Move all processing items back to the main queue (crash recovery)."""
-        count = 0
-        while True:
-            raw = self.client.rpoplpush(self.processing_key, self.queue_key)
-            if raw is None:
-                break
-            count += 1
-        if count:
-            logger.warning("Recovered %d stale processing jobs", count)
-        return count
+    def recover_stale(
+        self,
+        decide: Callable[[dict[str, Any]], str] | None = None,
+    ) -> int:
+        """Recover abandoned processing messages using MySQL ownership.
+
+        ``decide(payload)`` must return one of:
+        - ``leave`` — active lease; leave in processing
+        - ``requeue`` — lease expired; move back to main queue
+        - ``discard`` — terminal/missing; ACK (remove) without requeue
+
+        Without ``decide``, returns 0 and does not drain the list (safe multi-worker
+        default). Never blindly RPOPLPUSH the entire processing list.
+        """
+        if decide is None:
+            logger.info("recover_stale skipped — no ownership classifier provided")
+            return 0
+
+        raw_items = self.client.lrange(self.processing_key, 0, -1)
+        if not raw_items:
+            return 0
+
+        requeued = 0
+        discarded = 0
+        for raw in raw_items:
+            try:
+                payload = json.loads(raw)
+            except (TypeError, json.JSONDecodeError):
+                removed = int(self.client.lrem(self.processing_key, 1, raw))
+                if removed:
+                    discarded += 1
+                continue
+
+            action = decide(payload)
+            if action == "leave":
+                continue
+            if action == "discard":
+                removed = int(self.client.lrem(self.processing_key, 1, raw))
+                if removed:
+                    discarded += 1
+                continue
+            if action == "requeue":
+                # Only requeue if we still own the processing entry (avoid races
+                # with a concurrent ACK from the active worker).
+                removed = int(self.client.lrem(self.processing_key, 1, raw))
+                if removed:
+                    self.client.lpush(self.queue_key, raw)
+                    requeued += 1
+                continue
+
+            logger.warning(
+                "recover_stale_unknown_action action=%s job_id=%s",
+                action,
+                payload.get("job_id"),
+            )
+
+        if requeued or discarded:
+            logger.warning(
+                "Recovered stale processing jobs requeued=%s discarded=%s",
+                requeued,
+                discarded,
+            )
+        return requeued
 
     def ping(self) -> bool:
         try:
@@ -100,3 +158,6 @@ class DocumentQueue:
 
     def depth(self) -> int:
         return int(self.client.llen(self.queue_key))
+
+    def processing_depth(self) -> int:
+        return int(self.client.llen(self.processing_key))
