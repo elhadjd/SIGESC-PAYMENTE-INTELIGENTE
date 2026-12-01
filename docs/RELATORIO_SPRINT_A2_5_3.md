@@ -11,7 +11,7 @@
 ## 1. Branch e commit
 
 - Branch: `cursor/zpi-sprint-a2-5-3-atomic-redis-recovery-96b7`
-- Commit de referência: (ver `git log -1` na branch após push)
+- Commit de referência: `544ee67f6ec405d25d1222d83f0780db33fd7c95`
 
 ---
 
