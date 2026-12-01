@@ -39,6 +39,8 @@ class Settings(BaseSettings):
     job_max_retries: int = 3
     job_retry_backoff_seconds: int = 30
     job_visibility_timeout_seconds: int = 300
+    # Sprint A2.5.2 — heartbeat interval must be < visibility timeout
+    job_lease_heartbeat_seconds: float = 60.0
     # Sprint A2.3 — transactional outbox dispatcher
     outbox_batch_size: int = 20
     outbox_lease_seconds: int = 30

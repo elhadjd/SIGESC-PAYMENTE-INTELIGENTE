@@ -382,9 +382,16 @@ def test_duplicate_publish_worker_skips(db: Session, queue, storage_root):
     )
     db.commit()
 
+    from app.services.job_claim import JobOwnership
+
     job = db.get(ProcessingJob, job_id)
     assert job is not None
-    result = DocumentProcessor(db, storage=storage).process(job)
+    result = DocumentProcessor(db, storage=storage).process(
+        job,
+        ownership=JobOwnership(
+            job_id=job.id, worker_id="reentry", lease_token="unused"
+        ),
+    )
     db.refresh(db.get(Document, doc_id))
     assert db.get(Document, doc_id).status == DocumentStatus.COMPLETED.value
     assert result is not None

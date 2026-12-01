@@ -5,13 +5,14 @@ Run: python -m app.workers.processor
 Also ticks the transactional outbox dispatcher so PENDING events reach Redis
 without a separate process (Sprint A2.3).
 
-Sprint A2.5: atomic MySQL job claim + MySQL-authoritative recover_stale.
+Sprint A2.5 / A2.5.2: atomic MySQL claim, lease_token fencing, heartbeat renew.
 """
 
 from __future__ import annotations
 
 import signal
 import sys
+import threading
 import time
 import uuid
 from typing import Any
@@ -22,12 +23,14 @@ from app.database import SessionLocal
 from app.models.enums import JobStatus
 from app.models.processing_job import ProcessingJob
 from app.services.job_claim import (
+    OwnershipLostError,
     ProcessingMessageAction,
     classify_processing_message,
     release_job_lock,
     renew_job_lease,
     try_claim_job,
 )
+from app.services.lease_heartbeat import LeaseHeartbeat
 from app.services.outbox_dispatcher import OutboxDispatcher
 from app.services.processing import DocumentProcessor
 from app.services.queue import DocumentQueue
@@ -36,12 +39,14 @@ setup_logging()
 logger = get_logger("zpi.worker")
 
 _running = True
+_shutdown = threading.Event()
 
 
 def _handle_signal(signum: int, frame: object) -> None:  # noqa: ARG001
     global _running
     logger.info("Received signal %s — shutting down", signum)
     _running = False
+    _shutdown.set()
 
 
 def _dispatch_outbox(queue: DocumentQueue, owner: str) -> None:
@@ -77,7 +82,6 @@ def _make_recover_decide(visibility_timeout_seconds: int):
             return action.value
         except Exception:
             logger.exception("recover_classify_failed job_id=%s", job_id)
-            # Fail closed: do not steal work on MySQL errors
             return ProcessingMessageAction.LEAVE.value
         finally:
             db.close()
@@ -89,11 +93,23 @@ def run_worker() -> None:
     settings = get_settings()
     worker_id = f"worker-{uuid.uuid4().hex[:8]}"
     queue = DocumentQueue(settings)
-    logger.info("Worker %s starting (queue=%s)", worker_id, settings.queue_name)
+    heartbeat_interval = float(settings.job_lease_heartbeat_seconds)
+    visibility = int(settings.job_visibility_timeout_seconds)
+    if heartbeat_interval >= visibility:
+        raise RuntimeError(
+            "job_lease_heartbeat_seconds must be < job_visibility_timeout_seconds"
+        )
 
-    # MySQL-authoritative recovery — never drains active leases (A2.5)
+    logger.info(
+        "Worker %s starting (queue=%s heartbeat=%ss visibility=%ss)",
+        worker_id,
+        settings.queue_name,
+        heartbeat_interval,
+        visibility,
+    )
+
     recovered = queue.recover_stale(
-        decide=_make_recover_decide(settings.job_visibility_timeout_seconds)
+        decide=_make_recover_decide(visibility)
     )
     logger.info("Recovered %d stale jobs", recovered)
 
@@ -101,16 +117,23 @@ def run_worker() -> None:
     signal.signal(signal.SIGTERM, _handle_signal)
 
     last_outbox = 0.0
-    while _running:
-        # Publish pending outbox events frequently
+    while _running and not _shutdown.is_set():
         now = time.monotonic()
         if now - last_outbox >= settings.outbox_poll_interval_seconds:
             _dispatch_outbox(queue, owner=f"{worker_id}-outbox")
             last_outbox = now
 
+        if _shutdown.is_set():
+            break
+
         payload = queue.dequeue(timeout=5)
         if payload is None:
             continue
+
+        if _shutdown.is_set():
+            # Stop accepting work: put message back without claiming
+            queue.requeue(payload)
+            break
 
         job_id = payload.get("job_id")
         document_id = payload.get("document_id")
@@ -128,6 +151,8 @@ def run_worker() -> None:
             continue
 
         db = SessionLocal()
+        heartbeat: LeaseHeartbeat | None = None
+        ownership = None
         try:
             job = db.get(ProcessingJob, job_id)
             if job is None:
@@ -135,7 +160,6 @@ def run_worker() -> None:
                 queue.ack(payload)
                 continue
 
-            # Fast-path: terminal jobs never re-enter OCR
             if job.status in (JobStatus.SUCCEEDED.value, JobStatus.DEAD.value):
                 logger.info(
                     "Duplicate delivery for terminal job %s status=%s — ack",
@@ -145,16 +169,13 @@ def run_worker() -> None:
                 queue.ack(payload)
                 continue
 
-            claimed = try_claim_job(
+            claim = try_claim_job(
                 db,
                 str(job_id),
                 worker_id,
-                visibility_timeout_seconds=settings.job_visibility_timeout_seconds,
+                visibility_timeout_seconds=visibility,
             )
-            if claimed is None:
-                # Another worker holds a fresh lease, or job not claimable —
-                # ACK this delivery so we do not leave a stuck processing entry
-                # and do not steal work.
+            if claim is None:
                 logger.info(
                     "Claim lost for job %s — ack duplicate/contended delivery",
                     job_id,
@@ -162,13 +183,35 @@ def run_worker() -> None:
                 queue.ack(payload)
                 continue
 
-            if not renew_job_lease(db, claimed.id, worker_id):
+            ownership = claim.ownership
+            if not renew_job_lease(
+                db,
+                ownership.job_id,
+                ownership.worker_id,
+                lease_token=ownership.lease_token,
+            ):
                 logger.warning("Lost lease before process job=%s — ack", job_id)
                 queue.ack(payload)
                 continue
 
+            heartbeat = LeaseHeartbeat(
+                ownership,
+                interval_seconds=heartbeat_interval,
+                session_factory=SessionLocal,
+                cancelled=_shutdown,
+            )
+            heartbeat.start()
+
             processor = DocumentProcessor(db)
-            processor.process(claimed)
+            processor.process(
+                claim.job,
+                ownership=ownership,
+                lost_check=heartbeat.should_abort,
+            )
+            queue.ack(payload)
+        except OwnershipLostError as exc:
+            logger.warning("Ownership lost job=%s: %s — ack", job_id, exc)
+            # Do not release — another worker may own the lease
             queue.ack(payload)
         except Exception as exc:
             logger.exception("Job %s failed: %s", job_id, exc)
@@ -176,22 +219,45 @@ def run_worker() -> None:
             db2 = SessionLocal()
             try:
                 job = db2.get(ProcessingJob, job_id)
-                if job and job.attempt < job.max_attempts and job.status != JobStatus.DEAD.value:
-                    # Ensure another worker can claim after visibility/backoff
+                if (
+                    job
+                    and ownership is not None
+                    and job.attempt < job.max_attempts
+                    and job.status != JobStatus.DEAD.value
+                ):
+                    # Failure path inside process() already CAS-marked RETRYING
+                    # when ownership held. If still RUNNING, try owned release.
                     if job.status == JobStatus.RUNNING.value:
-                        # process() may have rolled back before setting RETRYING
-                        job.status = JobStatus.RETRYING.value
-                        db2.commit()
-                    release_job_lock(db2, str(job_id), worker_id=worker_id)
+                        release_job_lock(
+                            db2,
+                            ownership.job_id,
+                            ownership.worker_id,
+                            lease_token=ownership.lease_token,
+                        )
+                        # If release failed, another owner holds it — just ack
                     time.sleep(settings.job_retry_backoff_seconds)
-                    queue.requeue(payload)
+                    # Only requeue if we still had (or just released) ownership
+                    # and job is retryable — re-read
+                    db2.expire_all()
+                    job2 = db2.get(ProcessingJob, job_id)
+                    if job2 and job2.status == JobStatus.RETRYING.value:
+                        queue.requeue(payload)
+                    else:
+                        queue.ack(payload)
                 else:
-                    if job is not None:
-                        release_job_lock(db2, str(job_id), worker_id=worker_id)
+                    if ownership is not None:
+                        release_job_lock(
+                            db2,
+                            ownership.job_id,
+                            ownership.worker_id,
+                            lease_token=ownership.lease_token,
+                        )
                     queue.ack(payload)
             finally:
                 db2.close()
         finally:
+            if heartbeat is not None:
+                heartbeat.stop()
             db.close()
 
     logger.info("Worker %s stopped", worker_id)
