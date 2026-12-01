@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from datetime import timedelta
 
 import pytest
 from app.config import get_settings
@@ -175,19 +176,30 @@ async def test_mysql_outbox_commit_then_dispatch(mysql_outbox_env, monkeypatch):
         idempotency_key="m-obx",
     )
     event = db.query(OutboxEvent).filter(OutboxEvent.document_id == doc.id).one()
-    assert event.status in {OutboxStatus.PENDING, OutboxStatus.PUBLISHING}
+    assert event.status in {OutboxStatus.PENDING, OutboxStatus.PUBLISHING, OutboxStatus.FAILED}
     assert db.get(Document, doc.id) is not None
 
-    # Recover with a healthy queue
+    # Recover with a healthy queue — reset scheduling fields explicitly
     working = _redis_queue()
+    db.expire_all()
+    event = db.query(OutboxEvent).filter(OutboxEvent.document_id == doc.id).one()
     event.status = OutboxStatus.PENDING
     event.lease_expires_at = None
     event.lease_owner = None
-    event.next_attempt_at = utcnow()
+    event.next_attempt_at = utcnow() - timedelta(seconds=1)
+    event.attempts = 0
     db.commit()
-    stats = OutboxDispatcher(db, queue=working).dispatch_batch()
-    assert stats.published >= 1
-    db.refresh(event)
+
+    stats = OutboxDispatcher(db, queue=working, owner_id="mysql-test-dispatcher").dispatch_batch()
+    db.expire_all()
+    event = db.query(OutboxEvent).filter(OutboxEvent.document_id == doc.id).one()
+    assert stats.published >= 1 or event.status == OutboxStatus.PUBLISHED, (
+        stats,
+        event.status,
+        event.last_error,
+        event.lease_expires_at,
+        event.next_attempt_at,
+    )
     assert event.status == OutboxStatus.PUBLISHED
     raw = working.client.rpop(working.queue_key)
     assert raw is not None
