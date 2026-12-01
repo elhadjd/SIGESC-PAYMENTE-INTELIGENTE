@@ -49,6 +49,9 @@ class Settings(BaseSettings):
     storage_root: Path = Field(default=Path("/var/lib/zpi/storage"))
     max_upload_bytes: int = 15 * 1024 * 1024  # 15 MB
     max_pdf_pages: int = 20
+    # Sprint A2.2 — orphan reconciliation grace (seconds); default 1 hour
+    storage_reconcile_grace_seconds: int = 3600
+    storage_reconcile_lock_timeout_seconds: int = 300
     allowed_extensions: set[str] = Field(
         default_factory=lambda: {".pdf", ".jpg", ".jpeg", ".png", ".webp"}
     )
