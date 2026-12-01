@@ -41,6 +41,11 @@ class Settings(BaseSettings):
     job_visibility_timeout_seconds: int = 300
     # Sprint A2.5.2 — heartbeat interval must be < visibility timeout
     job_lease_heartbeat_seconds: float = 60.0
+    # Sprint A2.5.3 — periodic recover + MySQL→Redis reconciliation
+    job_recover_interval_seconds: float = 30.0
+    job_reconcile_interval_seconds: float = 60.0
+    job_reconcile_batch_size: int = 50
+    job_reconcile_lock_seconds: int = 55
     # Sprint A2.3 — transactional outbox dispatcher
     outbox_batch_size: int = 20
     outbox_lease_seconds: int = 30

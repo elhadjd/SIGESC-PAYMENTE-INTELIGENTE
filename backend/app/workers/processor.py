@@ -6,6 +6,7 @@ Also ticks the transactional outbox dispatcher so PENDING events reach Redis
 without a separate process (Sprint A2.3).
 
 Sprint A2.5 / A2.5.2: atomic MySQL claim, lease_token fencing, heartbeat renew.
+Sprint A2.5.3: Lua-atomic recover/requeue, periodic recover + queue reconcile.
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ from app.services.lease_heartbeat import LeaseHeartbeat
 from app.services.outbox_dispatcher import OutboxDispatcher
 from app.services.processing import DocumentProcessor
 from app.services.queue import DocumentQueue
+from app.services.queue_reconciler import QueueReconciler
 
 setup_logging()
 logger = get_logger("zpi.worker")
@@ -82,11 +84,52 @@ def _make_recover_decide(visibility_timeout_seconds: int):
             return action.value
         except Exception:
             logger.exception("recover_classify_failed job_id=%s", job_id)
+            # Fail closed: do not steal work on MySQL errors
             return ProcessingMessageAction.LEAVE.value
         finally:
             db.close()
 
     return decide
+
+
+def _run_recover(
+    queue: DocumentQueue,
+    *,
+    worker_id: str,
+    visibility: int,
+    lock_ttl: int,
+) -> int:
+    """Periodic/startup recover with Redis NX lock (multi-worker safe)."""
+    owner = f"{worker_id}-recover"
+    if not queue.try_acquire_lock(
+        queue.recover_lock_key, owner, ttl_seconds=lock_ttl
+    ):
+        return 0
+    try:
+        return queue.recover_stale(decide=_make_recover_decide(visibility))
+    except Exception:
+        logger.exception("periodic_recover_failed")
+        return 0
+    finally:
+        queue.release_lock(queue.recover_lock_key, owner)
+
+
+def _run_reconcile(queue: DocumentQueue, *, worker_id: str) -> None:
+    db = SessionLocal()
+    try:
+        stats = QueueReconciler(
+            db, queue, owner_id=f"{worker_id}-reconcile"
+        ).reconcile_batch()
+        if stats.republished:
+            logger.info(
+                "reconcile_tick republished=%s scanned=%s",
+                stats.republished,
+                stats.scanned,
+            )
+    except Exception:
+        logger.exception("periodic_reconcile_failed")
+    finally:
+        db.close()
 
 
 def run_worker() -> None:
@@ -95,21 +138,29 @@ def run_worker() -> None:
     queue = DocumentQueue(settings)
     heartbeat_interval = float(settings.job_lease_heartbeat_seconds)
     visibility = int(settings.job_visibility_timeout_seconds)
+    recover_interval = float(settings.job_recover_interval_seconds)
+    reconcile_interval = float(settings.job_reconcile_interval_seconds)
     if heartbeat_interval >= visibility:
         raise RuntimeError(
             "job_lease_heartbeat_seconds must be < job_visibility_timeout_seconds"
         )
 
     logger.info(
-        "Worker %s starting (queue=%s heartbeat=%ss visibility=%ss)",
+        "Worker %s starting (queue=%s heartbeat=%ss visibility=%ss "
+        "recover=%ss reconcile=%ss)",
         worker_id,
         settings.queue_name,
         heartbeat_interval,
         visibility,
+        recover_interval,
+        reconcile_interval,
     )
 
-    recovered = queue.recover_stale(
-        decide=_make_recover_decide(visibility)
+    recovered = _run_recover(
+        queue,
+        worker_id=worker_id,
+        visibility=visibility,
+        lock_ttl=max(5, int(recover_interval)),
     )
     logger.info("Recovered %d stale jobs", recovered)
 
@@ -117,11 +168,28 @@ def run_worker() -> None:
     signal.signal(signal.SIGTERM, _handle_signal)
 
     last_outbox = 0.0
+    last_recover = time.monotonic()
+    last_reconcile = time.monotonic()
     while _running and not _shutdown.is_set():
         now = time.monotonic()
         if now - last_outbox >= settings.outbox_poll_interval_seconds:
             _dispatch_outbox(queue, owner=f"{worker_id}-outbox")
             last_outbox = now
+
+        if now - last_recover >= recover_interval:
+            n = _run_recover(
+                queue,
+                worker_id=worker_id,
+                visibility=visibility,
+                lock_ttl=max(5, int(recover_interval)),
+            )
+            if n:
+                logger.info("periodic_recover requeued=%s", n)
+            last_recover = now
+
+        if now - last_reconcile >= reconcile_interval:
+            _run_reconcile(queue, worker_id=worker_id)
+            last_reconcile = now
 
         if _shutdown.is_set():
             break
@@ -225,8 +293,6 @@ def run_worker() -> None:
                     and job.attempt < job.max_attempts
                     and job.status != JobStatus.DEAD.value
                 ):
-                    # Failure path inside process() already CAS-marked RETRYING
-                    # when ownership held. If still RUNNING, try owned release.
                     if job.status == JobStatus.RUNNING.value:
                         release_job_lock(
                             db2,
@@ -234,10 +300,7 @@ def run_worker() -> None:
                             ownership.worker_id,
                             lease_token=ownership.lease_token,
                         )
-                        # If release failed, another owner holds it — just ack
                     time.sleep(settings.job_retry_backoff_seconds)
-                    # Only requeue if we still had (or just released) ownership
-                    # and job is retryable — re-read
                     db2.expire_all()
                     job2 = db2.get(ProcessingJob, job_id)
                     if job2 and job2.status == JobStatus.RETRYING.value:
