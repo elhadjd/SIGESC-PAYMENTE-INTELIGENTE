@@ -65,6 +65,8 @@ class AntifraudEngine:
             score += 0.35
 
         if near_duplicate_phash:
+            # Never embed foreign document IDs in consumer-visible evidence
+            _ = near_duplicate_id  # retained for internal callers; not exposed
             alerts.append(
                 FraudAlertData(
                     alert_code="PERCEPTUAL_NEAR_DUPLICATE",
@@ -73,7 +75,7 @@ class AntifraudEngine:
                         "Visually similar image detected via perceptual hashing. "
                         "This is an indicator only — not a definitive fraud classification."
                     ),
-                    evidence=f"similar_to={near_duplicate_id}" if near_duplicate_id else None,
+                    evidence="near_duplicate_detected_in_tenant",
                     score_contribution=0.15,
                 )
             )
@@ -85,6 +87,7 @@ class AntifraudEngine:
                     alert_code="REPEATED_TRANSACTION_REFERENCE",
                     severity=AlertSeverity.HIGH.value,
                     message="The same transaction reference was used on another document",
+                    evidence="duplicate_reference_in_tenant",
                     score_contribution=0.30,
                 )
             )

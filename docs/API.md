@@ -44,6 +44,10 @@ Campos form do upload: `file` (obrigatório), `external_reference`, `idempotency
 `expected_amount`, `expected_currency`, `expected_beneficiary`, `expected_account`,
 `expected_reference`, `expected_date`. Header opcional: `Idempotency-Key`.
 
+Idempotência (Sprint A1): âmbito `(tenant_id, application_id, idempotency_key)`.
+Mesma chave com conteúdo/metadados diferentes → **HTTP 409**. Aplicações diferentes
+nunca partilham o documento. Ver `docs/API_CONTRACT.md`.
+
 ## Análises
 
 | Método | Caminho | Auth | Descrição |

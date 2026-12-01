@@ -1,4 +1,4 @@
-"""Document repository with tenant isolation."""
+"""Document repository with tenant and application isolation."""
 
 from __future__ import annotations
 
@@ -19,13 +19,6 @@ class DocumentRepository:
             .first()
         )
 
-    def find_by_sha256(self, tenant_id: str, sha256: str) -> Document | None:
-        return (
-            self.db.query(Document)
-            .filter(Document.tenant_id == tenant_id, Document.sha256 == sha256)
-            .first()
-        )
-
     def find_by_idempotency(
         self, tenant_id: str, application_id: str, key: str
     ) -> Document | None:
@@ -37,6 +30,46 @@ class DocumentRepository:
                 Document.idempotency_key == key,
             )
             .first()
+        )
+
+    def hash_seen_elsewhere_in_tenant(
+        self,
+        *,
+        tenant_id: str,
+        sha256: str,
+        exclude_application_id: str,
+        exclude_document_id: str | None = None,
+    ) -> bool:
+        """
+        Antifraud signal: identical content already registered under another app
+        in this tenant. Does not return identifiers.
+        """
+        q = self.db.query(Document.id).filter(
+            Document.tenant_id == tenant_id,
+            Document.sha256 == sha256,
+            Document.application_id != exclude_application_id,
+        )
+        if exclude_document_id:
+            q = q.filter(Document.id != exclude_document_id)
+        return q.first() is not None
+
+    def hash_seen_in_tenant(
+        self,
+        *,
+        tenant_id: str,
+        sha256: str,
+        exclude_document_id: str,
+    ) -> bool:
+        """True if any other document in the tenant shares this SHA-256."""
+        return (
+            self.db.query(Document.id)
+            .filter(
+                Document.tenant_id == tenant_id,
+                Document.sha256 == sha256,
+                Document.id != exclude_document_id,
+            )
+            .first()
+            is not None
         )
 
     def list(

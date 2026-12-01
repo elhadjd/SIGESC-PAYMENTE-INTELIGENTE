@@ -68,3 +68,5 @@ def test_duplicate_reference_check():
     )
     by_name = {c.check_name: c for c in outcome.checks}
     assert by_name["duplicate_transaction_reference"].result == CheckResult.FAIL.value
+    assert by_name["duplicate_transaction_reference"].actual_value is None
+    assert "doc-other" not in (by_name["duplicate_transaction_reference"].message or "")

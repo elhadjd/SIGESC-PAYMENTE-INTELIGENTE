@@ -27,7 +27,11 @@ from app.schemas.document import (
     DocumentListResponse,
 )
 from app.security.deps import AdminContext, AppContext, get_admin_context, get_app_context
-from app.services.document_service import DocumentService, FileValidationError
+from app.services.document_service import (
+    DocumentService,
+    FileValidationError,
+    IdempotencyConflictError,
+)
 from app.services.storage import StorageService
 
 router = APIRouter(prefix="/documents", tags=["documents"])
@@ -71,6 +75,8 @@ async def upload_document(
         )
     except FileValidationError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except IdempotencyConflictError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
     return DocumentAcceptedResponse(
         id=document.id,

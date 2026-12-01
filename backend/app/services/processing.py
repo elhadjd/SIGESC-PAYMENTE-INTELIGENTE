@@ -67,16 +67,15 @@ class DocumentProcessor:
             content = self.storage.read(document.stored_path)
             extraction = self.extraction.extract(content, document.mime_type)
 
-            # Duplicate reference detection within tenant
+            # Duplicate reference detection within tenant (boolean only — no foreign IDs)
             ref_field = next(
                 (f for f in extraction.fields if f.field_name in {"reference", "transaction_id"} and f.field_value),
                 None,
             )
             duplicate_ref = False
-            duplicate_ref_id = None
             if ref_field and ref_field.field_value:
                 prior_field = (
-                    self.db.query(ExtractedField)
+                    self.db.query(ExtractedField.id)
                     .join(Analysis)
                     .filter(
                         ExtractedField.tenant_id == document.tenant_id,
@@ -86,18 +85,15 @@ class DocumentProcessor:
                     )
                     .first()
                 )
-                if prior_field:
-                    duplicate_ref = True
-                    duplicate_ref_id = prior_field.analysis.document_id
+                duplicate_ref = prior_field is not None
 
-            # Hash duplicate: another document with same hash (shouldn't exist due to unique)
-            # or prior noted in error_message
+            # Hash reuse in tenant (cross-app or prior upload) — antifraud signal only
             duplicate_hash = bool(
-                document.error_message and "Duplicate SHA-256" in document.error_message
+                document.error_message and "hash_reused_in_tenant" in document.error_message
             )
             if not duplicate_hash:
                 other = (
-                    self.db.query(Document)
+                    self.db.query(Document.id)
                     .filter(
                         Document.tenant_id == document.tenant_id,
                         Document.sha256 == document.sha256,
@@ -120,16 +116,15 @@ class DocumentProcessor:
                 expected,
                 duplicate_hash=duplicate_hash,
                 duplicate_reference=duplicate_ref,
-                duplicate_reference_id=duplicate_ref_id,
+                duplicate_reference_id=None,
             )
 
-            # Near-duplicate phash among tenant images
+            # Near-duplicate phash among tenant images (boolean only)
             near_dup = False
-            near_dup_id = None
             phash_probe = self.antifraud.compute_phash(content, document.mime_type)
             if phash_probe:
                 similar = (
-                    self.db.query(Document)
+                    self.db.query(Document.id)
                     .filter(
                         Document.tenant_id == document.tenant_id,
                         Document.perceptual_hash == phash_probe,
@@ -137,9 +132,7 @@ class DocumentProcessor:
                     )
                     .first()
                 )
-                if similar:
-                    near_dup = True
-                    near_dup_id = similar.id
+                near_dup = similar is not None
 
             antifraud = self.antifraud.analyze(
                 content=content,
@@ -149,7 +142,7 @@ class DocumentProcessor:
                 verification_checks=verification.checks,
                 duplicate_hash=duplicate_hash,
                 near_duplicate_phash=near_dup,
-                near_duplicate_id=near_dup_id,
+                near_duplicate_id=None,
                 duplicate_reference=duplicate_ref,
             )
             document.perceptual_hash = antifraud.perceptual_hash or document.perceptual_hash

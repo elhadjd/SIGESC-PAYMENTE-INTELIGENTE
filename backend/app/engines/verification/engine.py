@@ -112,13 +112,15 @@ class VerificationEngine:
                 score=0.0 if duplicate_hash else 1.0,
             )
         )
+        # Do not expose foreign document IDs to API consumers
+        _ = duplicate_reference_id
         checks.append(
             CheckOutcome(
                 check_name="duplicate_transaction_reference",
                 result=CheckResult.FAIL.value if duplicate_reference else CheckResult.PASS.value,
-                actual_value=duplicate_reference_id,
+                actual_value=None,
                 message=(
-                    f"Transaction reference already used (document {duplicate_reference_id})"
+                    "Transaction reference already used within this tenant"
                     if duplicate_reference
                     else "No duplicate transaction reference detected"
                 ),

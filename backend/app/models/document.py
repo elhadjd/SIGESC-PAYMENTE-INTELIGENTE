@@ -8,6 +8,7 @@ from sqlalchemy import (
     BigInteger,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -21,9 +22,32 @@ from app.models.mixins import TimestampMixin, UUIDPrimaryKeyMixin
 
 
 class Document(Base, UUIDPrimaryKeyMixin, TimestampMixin):
+    """
+    Document registration is scoped per application.
+
+    Constraints:
+    - UNIQUE (tenant_id, application_id, idempotency_key) for request idempotency
+      (MySQL allows multiple NULLs, so uploads without a key remain independent).
+    - No UNIQUE on (tenant_id, sha256): the same file may be registered by
+      different applications as independent documents.
+    - Non-unique indexes on sha256 support antifraud lookups without sharing rows.
+    """
+
     __tablename__ = "documents"
     __table_args__ = (
-        UniqueConstraint("tenant_id", "sha256", name="uq_document_tenant_sha256"),
+        UniqueConstraint(
+            "tenant_id",
+            "application_id",
+            "idempotency_key",
+            name="uq_document_tenant_app_idempotency",
+        ),
+        Index("ix_documents_tenant_sha256", "tenant_id", "sha256"),
+        Index(
+            "ix_documents_tenant_app_sha256",
+            "tenant_id",
+            "application_id",
+            "sha256",
+        ),
     )
 
     tenant_id: Mapped[str] = mapped_column(

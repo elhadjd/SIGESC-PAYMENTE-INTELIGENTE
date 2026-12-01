@@ -447,3 +447,16 @@ A base é sólida e a regra financeira `PENDING` está correcta no código actua
 3. Exposição e hardening de infra (Redis/MySQL/secrets/rate limit)
 
 **Próximo passo:** aprovação deste relatório e do plano de correções antes de qualquer implementação.
+
+---
+
+## Remediação Sprint A1 (implementada)
+
+A vulnerabilidade **P0 — deduplicação SHA-256 cross-application** foi corrigida na
+Sprint A1. Ver:
+
+- `docs/ARCHITECTURE.md`
+- `docs/DATABASE.md`
+- `docs/API_CONTRACT.md`
+- `docs/SECURITY.md`
+- Migration Alembic `002_document_idempotency_scope.py`

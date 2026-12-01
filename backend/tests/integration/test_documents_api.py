@@ -112,7 +112,10 @@ def test_reject_invalid_file(client, application_with_key):
     assert resp.status_code == 400
 
 
-def test_duplicate_sha256(client, application_with_key, db_engine, queue, storage_root):
+def test_same_app_same_sha_different_keys_creates_independent_docs(
+    client, application_with_key, db_engine, queue, storage_root
+):
+    """Same app may register the same bytes under different idempotency keys."""
     _, api_key = application_with_key
     pdf = make_synthetic_pdf("unique content for dup test REF-DUP-X")
     r1 = client.post(
@@ -122,16 +125,15 @@ def test_duplicate_sha256(client, application_with_key, db_engine, queue, storag
         data={"idempotency_key": "idem-1"},
     )
     assert r1.status_code == 202
-    # Same bytes again — unique constraint path
     r2 = client.post(
         "/api/v1/documents",
         headers={"X-API-Key": api_key},
         files={"file": ("b.pdf", pdf, "application/pdf")},
         data={"idempotency_key": "idem-2"},
     )
-    # Either returns existing (integrity) or accepts with duplicate note
     assert r2.status_code == 202
     assert r2.json()["sha256"] == r1.json()["sha256"]
+    assert r2.json()["id"] != r1.json()["id"]
 
 
 def test_idempotency(client, application_with_key):

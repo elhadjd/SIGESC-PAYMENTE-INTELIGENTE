@@ -45,6 +45,7 @@ def test_visual_difference_not_definitive_fraud():
     )
     assert any(a.alert_code == "PERCEPTUAL_NEAR_DUPLICATE" for a in outcome.alerts)
     assert outcome.fraud_risk_score < 1.0
-    assert "not a definitive fraud" in outcome.alerts[0].message.lower() or any(
-        "not a definitive" in a.message.lower() for a in outcome.alerts
-    )
+    alert = next(a for a in outcome.alerts if a.alert_code == "PERCEPTUAL_NEAR_DUPLICATE")
+    assert "not a definitive" in alert.message.lower()
+    assert alert.evidence == "near_duplicate_detected_in_tenant"
+    assert "other" not in (alert.evidence or "")

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -14,10 +16,18 @@ from app.models.processing_job import ProcessingJob
 from app.repositories.document_repo import DocumentRepository
 from app.services.audit import write_audit
 from app.services.file_validation import FileValidationError, validate_upload
+from app.services.idempotency import fingerprints_match
 from app.services.queue import DocumentQueue, QueueMessage
 from app.services.storage import StorageService
 
 logger = get_logger(__name__)
+
+
+class IdempotencyConflictError(Exception):
+    """Same idempotency key reused with a different payload."""
+
+    def __init__(self, message: str = "Idempotency key reused with a different request") -> None:
+        super().__init__(message)
 
 
 class DocumentService:
@@ -56,18 +66,49 @@ class DocumentService:
         Accept a document upload.
 
         Returns (document, created) where created=False for idempotent replay.
-        Raises FileValidationError / ValueError on rejection.
+        Raises FileValidationError / IdempotencyConflictError on rejection.
+
+        Isolation rules:
+        - Idempotency is scoped to (tenant_id, application_id, idempotency_key).
+        - Document rows are never shared across applications.
+        - Cross-app SHA-256 reuse may set a non-identifying antifraud flag only.
         """
+        meta = {
+            "external_reference": external_reference,
+            "expected_amount": expected_amount,
+            "expected_currency": expected_currency,
+            "expected_beneficiary": expected_beneficiary,
+            "expected_account": expected_account,
+            "expected_reference": expected_reference,
+            "expected_date": expected_date,
+        }
+
         if idempotency_key:
             existing = self.repo.find_by_idempotency(tenant_id, application_id, idempotency_key)
             if existing:
-                return existing, False
+                return self._resolve_idempotent_hit(
+                    existing, content_sha_placeholder=None, content=content, meta=meta
+                )
 
         validated = validate_upload(content, filename, settings=self.settings)
 
-        # Soft duplicate notice — still accept for processing but flag later;
-        # unique constraint on (tenant_id, sha256) prevents true duplicates.
-        prior = self.repo.find_by_sha256(tenant_id, validated.sha256)
+        if idempotency_key:
+            # Re-check after validation with real content hash (covers race window partially)
+            existing = self.repo.find_by_idempotency(tenant_id, application_id, idempotency_key)
+            if existing:
+                return self._resolve_idempotent_hit(
+                    existing,
+                    content_sha_placeholder=validated.sha256,
+                    content=None,
+                    meta=meta,
+                )
+
+        # Antifraud signal only — never reuse another application's row
+        hash_seen_elsewhere = self.repo.hash_seen_elsewhere_in_tenant(
+            tenant_id=tenant_id,
+            sha256=validated.sha256,
+            exclude_application_id=application_id,
+        )
 
         document_id = new_uuid()
         stored_path = await self.storage.save(
@@ -94,8 +135,9 @@ class DocumentService:
             expected_account=expected_account,
             expected_reference=expected_reference,
             expected_date=expected_date,
+            # Non-identifying flag for worker antifraud — no foreign IDs
             error_message=(
-                f"Duplicate SHA-256 of document {prior.id}" if prior else None
+                "hash_reused_in_tenant" if hash_seen_elsewhere else None
             ),
         )
 
@@ -137,7 +179,8 @@ class DocumentService:
                     "sha256_prefix": validated.sha256[:12],
                     "mime_type": validated.mime_type,
                     "size_bytes": validated.size_bytes,
-                    "duplicate_of": prior.id if prior else None,
+                    "hash_reused_in_tenant": hash_seen_elsewhere,
+                    "application_id": application_id,
                 },
             )
             self.db.commit()
@@ -145,26 +188,70 @@ class DocumentService:
             return document, True
         except IntegrityError:
             self.db.rollback()
-            # Race on sha256 uniqueness or idempotency
+            self._cleanup_orphan_file(stored_path)
+            # Only idempotency UNIQUE collisions are expected here — never return
+            # another application's document.
             if idempotency_key:
                 existing = self.repo.find_by_idempotency(
                     tenant_id, application_id, idempotency_key
                 )
                 if existing:
-                    return existing, False
-            existing = self.repo.find_by_sha256(tenant_id, validated.sha256)
-            if existing:
-                return existing, False
+                    return self._resolve_idempotent_hit(
+                        existing,
+                        content_sha_placeholder=validated.sha256,
+                        content=None,
+                        meta=meta,
+                    )
             raise
 
         except Exception:
             self.db.rollback()
+            self._cleanup_orphan_file(stored_path)
             raise
+
+    def _resolve_idempotent_hit(
+        self,
+        existing: Document,
+        *,
+        content_sha_placeholder: str | None,
+        content: bytes | None,
+        meta: dict,
+    ) -> tuple[Document, bool]:
+        if content is not None:
+            import hashlib
+
+            content_sha = hashlib.sha256(content).hexdigest()
+        else:
+            assert content_sha_placeholder is not None
+            content_sha = content_sha_placeholder
+
+        if not fingerprints_match(existing, content_sha256=content_sha, meta=meta):
+            raise IdempotencyConflictError(
+                "Idempotency key was already used with a different document or expected payment data"
+            )
+        return existing, False
+
+    @staticmethod
+    def _cleanup_orphan_file(stored_path: str) -> None:
+        try:
+            path = Path(stored_path)
+            if path.is_file():
+                path.unlink()
+                # remove empty parent dirs up to document folder
+                parent = path.parent
+                if parent.is_dir() and not any(parent.iterdir()):
+                    parent.rmdir()
+        except OSError as exc:
+            logger.warning("Failed to cleanup orphan file %s: %s", stored_path, exc)
 
 
 class DocumentIntakeError(Exception):
     pass
 
 
-# Re-export for API layer
-__all__ = ["DocumentService", "DocumentIntakeError", "FileValidationError"]
+__all__ = [
+    "DocumentService",
+    "DocumentIntakeError",
+    "FileValidationError",
+    "IdempotencyConflictError",
+]
