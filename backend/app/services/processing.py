@@ -1,0 +1,323 @@
+"""Document processing orchestration used by the worker.
+
+Idempotent: if an analysis already exists for the document, skip re-analysis.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+from sqlalchemy.orm import Session
+
+from app.core.logging import get_logger
+from app.engines.antifraud import AntifraudEngine
+from app.engines.extraction import ExtractionPipeline
+from app.engines.verification import VerificationEngine
+from app.engines.verification.engine import ExpectedPayment
+from app.models.analysis import Analysis, ExtractedField, FraudAlert, VerificationCheck
+from app.models.document import Document
+from app.models.enums import DocumentStatus, FinancialVerificationStatus, JobStatus
+from app.models.payment import Payment
+from app.models.processing_job import ProcessingJob
+from app.services.storage import StorageService
+
+logger = get_logger(__name__)
+ENGINE_VERSION = "0.1.0"
+
+
+class DocumentProcessor:
+    def __init__(
+        self,
+        db: Session,
+        storage: StorageService | None = None,
+        extraction: ExtractionPipeline | None = None,
+        verification: VerificationEngine | None = None,
+        antifraud: AntifraudEngine | None = None,
+    ) -> None:
+        self.db = db
+        self.storage = storage or StorageService()
+        self.extraction = extraction or ExtractionPipeline()
+        self.verification = verification or VerificationEngine()
+        self.antifraud = antifraud or AntifraudEngine()
+
+    def process(self, job: ProcessingJob) -> Analysis:
+        document = (
+            self.db.query(Document)
+            .filter(Document.id == job.document_id, Document.tenant_id == job.tenant_id)
+            .first()
+        )
+        if document is None:
+            raise ValueError(f"Document {job.document_id} not found")
+
+        # Idempotency: reuse existing analysis
+        existing = (
+            self.db.query(Analysis).filter(Analysis.document_id == document.id).first()
+        )
+        if existing and document.status == DocumentStatus.COMPLETED.value:
+            logger.info("Skipping already completed document %s", document.id)
+            return existing
+
+        job.status = JobStatus.RUNNING.value
+        job.attempt += 1
+        job.started_at = datetime.now(UTC).replace(tzinfo=None)
+        document.status = DocumentStatus.PROCESSING.value
+        self.db.commit()
+
+        try:
+            content = self.storage.read(document.stored_path)
+            extraction = self.extraction.extract(content, document.mime_type)
+
+            # Duplicate reference detection within tenant (boolean only — no foreign IDs)
+            ref_field = next(
+                (f for f in extraction.fields if f.field_name in {"reference", "transaction_id"} and f.field_value),
+                None,
+            )
+            duplicate_ref = False
+            if ref_field and ref_field.field_value:
+                prior_field = (
+                    self.db.query(ExtractedField.id)
+                    .join(Analysis)
+                    .filter(
+                        ExtractedField.tenant_id == document.tenant_id,
+                        ExtractedField.field_name.in_(["reference", "transaction_id"]),
+                        ExtractedField.field_value == ref_field.field_value,
+                        Analysis.document_id != document.id,
+                    )
+                    .first()
+                )
+                duplicate_ref = prior_field is not None
+
+            # Hash reuse in tenant (cross-app or prior upload) — antifraud signal only
+            duplicate_hash = bool(
+                document.error_message and "hash_reused_in_tenant" in document.error_message
+            )
+            if not duplicate_hash:
+                other = (
+                    self.db.query(Document.id)
+                    .filter(
+                        Document.tenant_id == document.tenant_id,
+                        Document.sha256 == document.sha256,
+                        Document.id != document.id,
+                    )
+                    .first()
+                )
+                duplicate_hash = other is not None
+
+            expected = ExpectedPayment(
+                amount=document.expected_amount,
+                currency=document.expected_currency,
+                beneficiary=document.expected_beneficiary,
+                account=document.expected_account,
+                reference=document.expected_reference,
+                date=document.expected_date,
+            )
+            verification = self.verification.verify(
+                extraction.fields,
+                expected,
+                duplicate_hash=duplicate_hash,
+                duplicate_reference=duplicate_ref,
+                duplicate_reference_id=None,
+            )
+
+            # Near-duplicate phash among tenant images (boolean only)
+            near_dup = False
+            phash_probe = self.antifraud.compute_phash(content, document.mime_type)
+            if phash_probe:
+                similar = (
+                    self.db.query(Document.id)
+                    .filter(
+                        Document.tenant_id == document.tenant_id,
+                        Document.perceptual_hash == phash_probe,
+                        Document.id != document.id,
+                    )
+                    .first()
+                )
+                near_dup = similar is not None
+
+            antifraud = self.antifraud.analyze(
+                content=content,
+                mime_type=document.mime_type,
+                sha256=document.sha256,
+                fields=extraction.fields,
+                verification_checks=verification.checks,
+                duplicate_hash=duplicate_hash,
+                near_duplicate_phash=near_dup,
+                near_duplicate_id=None,
+                duplicate_reference=duplicate_ref,
+            )
+            document.perceptual_hash = antifraud.perceptual_hash or document.perceptual_hash
+
+            # Decide document status
+            needs_review = (
+                antifraud.fraud_risk_score >= 0.45
+                or verification.documentary_status
+                == FinancialVerificationStatus.INCONCLUSIVE.value
+                or extraction.quality_score < 0.35
+            )
+            final_status = (
+                DocumentStatus.MANUAL_REVIEW.value
+                if needs_review
+                else DocumentStatus.COMPLETED.value
+            )
+
+            analysis = existing or Analysis(
+                tenant_id=document.tenant_id,
+                document_id=document.id,
+                application_id=document.application_id,
+            )
+            analysis.document_quality_score = extraction.quality_score
+            analysis.fraud_risk_score = antifraud.fraud_risk_score
+            analysis.financial_verification_status = (
+                verification.financial_verification_status
+            )
+            analysis.processing_status = final_status
+            analysis.raw_text = extraction.raw_text[:50000] if extraction.raw_text else None
+            analysis.summary = (
+                f"documentary={verification.documentary_status}; "
+                f"quality={extraction.quality_score}; "
+                f"fraud_risk={antifraud.fraud_risk_score}; "
+                f"financial=PENDING"
+            )
+            analysis.engine_version = ENGINE_VERSION
+
+            if existing:
+                # Clear prior child rows for reprocess
+                self.db.query(ExtractedField).filter(
+                    ExtractedField.analysis_id == analysis.id
+                ).delete()
+                self.db.query(VerificationCheck).filter(
+                    VerificationCheck.analysis_id == analysis.id
+                ).delete()
+                self.db.query(FraudAlert).filter(
+                    FraudAlert.analysis_id == analysis.id
+                ).delete()
+            else:
+                self.db.add(analysis)
+                self.db.flush()
+
+            for f in extraction.fields:
+                self.db.add(
+                    ExtractedField(
+                        analysis_id=analysis.id,
+                        tenant_id=document.tenant_id,
+                        field_name=f.field_name,
+                        field_value=f.field_value,
+                        confidence=f.confidence,
+                        page_number=f.page_number,
+                        evidence_text=f.evidence_text,
+                        source=f.source,
+                    )
+                )
+            for c in verification.checks:
+                self.db.add(
+                    VerificationCheck(
+                        analysis_id=analysis.id,
+                        tenant_id=document.tenant_id,
+                        check_name=c.check_name,
+                        result=c.result,
+                        expected_value=c.expected_value,
+                        actual_value=c.actual_value,
+                        message=c.message,
+                        score=c.score,
+                    )
+                )
+            for a in antifraud.alerts:
+                self.db.add(
+                    FraudAlert(
+                        analysis_id=analysis.id,
+                        tenant_id=document.tenant_id,
+                        alert_code=a.alert_code,
+                        severity=a.severity,
+                        message=a.message,
+                        evidence=a.evidence,
+                        score_contribution=a.score_contribution,
+                    )
+                )
+
+            # Payment record — always PENDING confirmation
+            payment = (
+                self.db.query(Payment)
+                .filter(Payment.document_id == document.id)
+                .first()
+            )
+            if payment is None:
+                amount_val = None
+                amount_field = next(
+                    (f for f in extraction.fields if f.field_name == "amount"), None
+                )
+                if amount_field and amount_field.field_value:
+                    try:
+                        amount_val = float(amount_field.field_value)
+                    except ValueError:
+                        amount_val = None
+                currency = next(
+                    (f.field_value for f in extraction.fields if f.field_name == "currency"),
+                    document.expected_currency,
+                )
+                self.db.add(
+                    Payment(
+                        tenant_id=document.tenant_id,
+                        application_id=document.application_id,
+                        document_id=document.id,
+                        external_reference=document.external_reference,
+                        amount=amount_val,
+                        currency=currency,
+                        beneficiary_name=next(
+                            (
+                                f.field_value
+                                for f in extraction.fields
+                                if f.field_name == "beneficiary_name"
+                            ),
+                            document.expected_beneficiary,
+                        ),
+                        beneficiary_account=next(
+                            (
+                                f.field_value
+                                for f in extraction.fields
+                                if f.field_name == "destination_account"
+                            ),
+                            document.expected_account,
+                        ),
+                        transaction_reference=ref_field.field_value if ref_field else None,
+                        status="PENDING",
+                        notes="Financial confirmation requires authorized financial source",
+                    )
+                )
+
+            document.status = final_status
+            document.processed_at = datetime.now(UTC).replace(tzinfo=None)
+            document.error_message = None if final_status != DocumentStatus.FAILED.value else document.error_message
+
+            job.status = JobStatus.SUCCEEDED.value
+            job.finished_at = datetime.now(UTC).replace(tzinfo=None)
+            job.last_error = None
+            self.db.commit()
+            self.db.refresh(analysis)
+            logger.info(
+                "Processed document %s → %s (quality=%.2f risk=%.2f)",
+                document.id,
+                final_status,
+                extraction.quality_score,
+                antifraud.fraud_risk_score,
+            )
+            return analysis
+
+        except Exception as exc:
+            logger.exception("Processing failed for document %s", document.id)
+            self.db.rollback()
+            # Reload and mark failure / retry
+            reloaded_doc = self.db.get(Document, job.document_id)
+            reloaded_job = self.db.get(ProcessingJob, job.id)
+            if reloaded_doc is None or reloaded_job is None:
+                raise
+            reloaded_job.last_error = str(exc)[:2000]
+            reloaded_job.finished_at = datetime.now(UTC).replace(tzinfo=None)
+            if reloaded_job.attempt >= reloaded_job.max_attempts:
+                reloaded_job.status = JobStatus.DEAD.value
+                reloaded_doc.status = DocumentStatus.FAILED.value
+                reloaded_doc.error_message = str(exc)[:2000]
+            else:
+                reloaded_job.status = JobStatus.RETRYING.value
+                reloaded_doc.status = DocumentStatus.QUEUED.value
+            self.db.commit()
+            raise
