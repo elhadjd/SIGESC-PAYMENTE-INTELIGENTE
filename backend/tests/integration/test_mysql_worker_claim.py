@@ -279,7 +279,7 @@ def test_two_workers_only_one_claims(mysql_redis_env):
                 worker_id,
                 visibility_timeout_seconds=visibility,
             )
-            return claimed.locked_by if claimed else None
+            return claimed.ownership.worker_id if claimed else None
         finally:
             session.close()
 
@@ -325,11 +325,12 @@ def test_duplicate_redis_messages_single_process(mysql_redis_env, monkeypatch):
 
     process_calls: list[str] = []
 
-    def _fake_process(self, claimed_job):  # noqa: ANN001
+    def _fake_process(self, claimed_job, *, ownership=None, lost_check=None):  # noqa: ANN001, ARG001
         process_calls.append(claimed_job.id)
         claimed_job.status = JobStatus.SUCCEEDED.value
         claimed_job.locked_by = None
         claimed_job.locked_at = None
+        claimed_job.lease_token = None
         doc_row = self.db.get(Document, claimed_job.document_id)
         if doc_row:
             doc_row.status = DocumentStatus.COMPLETED.value
@@ -353,7 +354,9 @@ def test_duplicate_redis_messages_single_process(mysql_redis_env, monkeypatch):
             if claimed is None:
                 queue.ack(payload)
                 return "ack-no-claim"
-            DocumentProcessor(session).process(claimed)
+            DocumentProcessor(session).process(
+                claimed.job, ownership=claimed.ownership
+            )
             queue.ack(payload)
             return "processed"
         finally:
@@ -409,7 +412,8 @@ def test_recover_stale_does_not_steal_active_lease(mysql_redis_env):
         visibility_timeout_seconds=env["visibility"],
     )
     assert claimed is not None
-    assert claimed.locked_by == "worker-A"
+    assert claimed.ownership.worker_id == "worker-A"
+    assert claimed.job.locked_by == "worker-A"
 
     # Worker B boots and runs recover_stale — must leave A's message alone
     requeued = queue.recover_stale(
@@ -463,7 +467,7 @@ def test_abandoned_job_recoverable_after_lease_expiry(mysql_redis_env):
     assert claimed is not None
 
     # Simulate abrupt death: age the lock beyond visibility timeout
-    claimed.locked_at = utcnow() - timedelta(seconds=env["visibility"] + 1)
+    claimed.job.locked_at = utcnow() - timedelta(seconds=env["visibility"] + 1)
     db.commit()
 
     action = classify_processing_message(
@@ -490,10 +494,11 @@ def test_abandoned_job_recoverable_after_lease_expiry(mysql_redis_env):
             visibility_timeout_seconds=env["visibility"],
         )
         assert reclaimed is not None
-        assert reclaimed.locked_by == "worker-B"
-        assert reclaimed.status == JobStatus.RUNNING.value
+        assert reclaimed.job.locked_by == "worker-B"
+        assert reclaimed.job.status == JobStatus.RUNNING.value
+        assert reclaimed.ownership.lease_token != claimed.ownership.lease_token
         # attempt not incremented again when reclaiming abandoned RUNNING
-        assert reclaimed.attempt == 1
+        assert reclaimed.job.attempt == 1
     finally:
         session_b.close()
 
@@ -534,7 +539,7 @@ def test_completed_job_duplicate_message_no_regression(mysql_redis_env, monkeypa
 
     process_calls = 0
 
-    def _boom(self, claimed_job):  # noqa: ANN001, ARG001
+    def _boom(self, claimed_job, *, ownership=None, lost_check=None):  # noqa: ANN001, ARG001
         nonlocal process_calls
         process_calls += 1
         raise AssertionError("process must not run for succeeded job")
@@ -644,6 +649,7 @@ def test_repeated_concurrent_claims_single_winner_per_cycle(mysql_redis_env):
             owned.status = JobStatus.RETRYING.value
             owned.locked_by = None
             owned.locked_at = None
+            owned.lease_token = None
             owner_session.commit()
         finally:
             owner_session.close()

@@ -10,24 +10,33 @@ from tests.conftest import SAMPLE_RECEIPT_TEXT, make_synthetic_image, make_synth
 
 
 def _process_queued(db_engine, queue, storage_root):
-    """Synchronously drain queue and process jobs (simulates worker)."""
+    """Synchronously drain queue and process jobs (simulates worker with claim)."""
+    import json
+    import uuid
+
+    from app.services.job_claim import try_claim_job
     from sqlalchemy.orm import sessionmaker
 
     Session = sessionmaker(bind=db_engine)
-    # Drain via direct redis list
     while True:
         raw = queue.client.rpop(queue.queue_key)
         if raw is None:
             break
-        import json
-
         payload = json.loads(raw)
         db = Session()
         try:
             job = db.get(ProcessingJob, payload["job_id"])
             assert job is not None
-            processor = DocumentProcessor(db, storage=StorageService())
-            processor.process(job)
+            claim = try_claim_job(
+                db,
+                job.id,
+                f"test-{uuid.uuid4().hex[:8]}",
+                visibility_timeout_seconds=300,
+            )
+            assert claim is not None
+            DocumentProcessor(db, storage=StorageService()).process(
+                claim.job, ownership=claim.ownership
+            )
         finally:
             db.close()
 
@@ -253,11 +262,18 @@ def test_processing_idempotent(client, application_with_key, db_engine, queue, s
     Session = sessionmaker(bind=db_engine)
     db = Session()
     try:
+        from app.services.job_claim import JobOwnership
+
         job = db.query(ProcessingJob).filter(ProcessingJob.document_id == doc_id).first()
         assert job is not None
-        # Force re-run
+        # Force re-run of already-SUCCEEDED job (ownership token unused on terminal skip)
         processor = DocumentProcessor(db, storage=StorageService())
-        processor.process(job)
+        processor.process(
+            job,
+            ownership=JobOwnership(
+                job_id=job.id, worker_id="reentry", lease_token="unused"
+            ),
+        )
         count = db.query(Analysis).filter(Analysis.document_id == doc_id).count()
         assert count == 1
     finally:

@@ -2,13 +2,14 @@
 
 Idempotent: if an analysis already exists for the document, skip re-analysis.
 
-Sprint A2.5: production workers must ``try_claim_job`` before ``process``.
-When ``job.status`` is already RUNNING (atomic claim), attempt is not
-re-incremented. Direct test callers may still pass PENDING/RETRYING.
+Sprint A2.5.2: ``process`` requires a valid ``JobOwnership`` from ``try_claim_job``.
+Final success/failure persistence uses CAS on ``lease_token`` so a stale owner
+cannot clear another worker's lock or commit results after losing the lease.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 
 from sqlalchemy.exc import IntegrityError
@@ -24,6 +25,13 @@ from app.models.document import Document
 from app.models.enums import DocumentStatus, FinancialVerificationStatus, JobStatus
 from app.models.payment import Payment
 from app.models.processing_job import ProcessingJob
+from app.services.job_claim import (
+    JobOwnership,
+    OwnershipLostError,
+    cas_mark_failure,
+    cas_mark_succeeded,
+    verify_ownership_row,
+)
 from app.services.storage import StorageService
 
 logger = get_logger(__name__)
@@ -45,7 +53,16 @@ class DocumentProcessor:
         self.verification = verification or VerificationEngine()
         self.antifraud = antifraud or AntifraudEngine()
 
-    def process(self, job: ProcessingJob) -> Analysis:
+    def process(
+        self,
+        job: ProcessingJob,
+        *,
+        ownership: JobOwnership,
+        lost_check: Callable[[], bool] | None = None,
+    ) -> Analysis:
+        """Process a claimed job. ``ownership`` is mandatory (no claim bypass)."""
+        self._require_ownership(job, ownership)
+
         document = (
             self.db.query(Document)
             .filter(Document.id == job.document_id, Document.tenant_id == job.tenant_id)
@@ -54,9 +71,6 @@ class DocumentProcessor:
         if document is None:
             raise ValueError(f"Document {job.document_id} not found")
 
-        # Idempotency (Sprint A2.3): duplicate Redis publishes must not re-analyse
-        # or regress terminal document states. UniqueConstraint(document_id) on
-        # analyses is the DB backstop.
         existing = (
             self.db.query(Analysis).filter(Analysis.document_id == document.id).first()
         )
@@ -65,6 +79,7 @@ class DocumentProcessor:
             DocumentStatus.MANUAL_REVIEW.value,
             DocumentStatus.FAILED.value,
         }
+
         if job.status == JobStatus.SUCCEEDED.value:
             logger.info("Skipping already succeeded job %s", job.id)
             if existing:
@@ -78,50 +93,58 @@ class DocumentProcessor:
                 document.status,
             )
             if job.status != JobStatus.SUCCEEDED.value:
-                job.status = JobStatus.SUCCEEDED.value
-                job.finished_at = datetime.now(UTC).replace(tzinfo=None)
-                job.locked_by = None
-                job.locked_at = None
+                if not cas_mark_succeeded(self.db, ownership):
+                    self.db.rollback()
+                    raise OwnershipLostError(
+                        f"Lost ownership marking terminal job {job.id}"
+                    )
                 self.db.commit()
+                self.db.expire_all()
             return existing
 
         if document.status in terminal_doc and existing is None:
-            # Terminal without analysis — do not regress to PROCESSING
             logger.warning(
                 "Terminal document %s without analysis — not reprocessing",
                 document.id,
             )
-            job.status = JobStatus.SUCCEEDED.value
-            job.finished_at = datetime.now(UTC).replace(tzinfo=None)
-            job.locked_by = None
-            job.locked_at = None
+            if not cas_mark_succeeded(self.db, ownership):
+                self.db.rollback()
+                raise OwnershipLostError(
+                    f"Lost ownership on terminal-without-analysis job {job.id}"
+                )
             self.db.commit()
-            # Fabricate is not allowed; raise so worker acks without requeue
             raise ValueError(f"Document {document.id} terminal without analysis")
 
-        now = datetime.now(UTC).replace(tzinfo=None)
-        if job.status == JobStatus.RUNNING.value:
-            # Already claimed atomically by the worker — do not bump attempt
-            if job.started_at is None:
-                job.started_at = now
-        elif job.status in (JobStatus.PENDING.value, JobStatus.RETRYING.value):
-            # Direct invocation (tests / single-process tools) without prior claim
-            job.status = JobStatus.RUNNING.value
-            job.attempt += 1
-            job.started_at = now
-        else:
-            raise ValueError(f"Job {job.id} not processable status={job.status}")
+        if job.status != JobStatus.RUNNING.value:
+            raise OwnershipLostError(
+                f"Job {job.id} not RUNNING under ownership (status={job.status})"
+            )
 
+        now = datetime.now(UTC).replace(tzinfo=None)
+        if job.started_at is None:
+            job.started_at = now
         document.status = DocumentStatus.PROCESSING.value
         self.db.commit()
 
-        try:
-            content = self.storage.read(document.stored_path)
-            extraction = self.extraction.extract(content, document.mime_type)
+        def _abort_if_lost() -> None:
+            if lost_check is not None and lost_check():
+                raise OwnershipLostError(f"Lease lost during processing job={job.id}")
+            if not verify_ownership_row(self.db, ownership):
+                raise OwnershipLostError(f"Ownership fence failed job={job.id}")
 
-            # Duplicate reference detection within tenant (boolean only — no foreign IDs)
+        try:
+            _abort_if_lost()
+            content = self.storage.read(document.stored_path)
+            _abort_if_lost()
+            extraction = self.extraction.extract(content, document.mime_type)
+            _abort_if_lost()
+
             ref_field = next(
-                (f for f in extraction.fields if f.field_name in {"reference", "transaction_id"} and f.field_value),
+                (
+                    f
+                    for f in extraction.fields
+                    if f.field_name in {"reference", "transaction_id"} and f.field_value
+                ),
                 None,
             )
             duplicate_ref = False
@@ -139,7 +162,6 @@ class DocumentProcessor:
                 )
                 duplicate_ref = prior_field is not None
 
-            # Hash reuse in tenant — dedicated column (Sprint A1.1); never error_message
             duplicate_hash = bool(document.duplicate_hash_in_tenant)
             if not duplicate_hash:
                 other = (
@@ -171,7 +193,6 @@ class DocumentProcessor:
                 duplicate_reference_id=None,
             )
 
-            # Near-duplicate phash among tenant images (boolean only)
             near_dup = False
             phash_probe = self.antifraud.compute_phash(content, document.mime_type)
             if phash_probe:
@@ -199,7 +220,6 @@ class DocumentProcessor:
             )
             document.perceptual_hash = antifraud.perceptual_hash or document.perceptual_hash
 
-            # Decide document status
             needs_review = (
                 antifraud.fraud_risk_score >= 0.45
                 or verification.documentary_status
@@ -211,6 +231,8 @@ class DocumentProcessor:
                 if needs_review
                 else DocumentStatus.COMPLETED.value
             )
+
+            _abort_if_lost()
 
             analysis = existing or Analysis(
                 tenant_id=document.tenant_id,
@@ -233,7 +255,6 @@ class DocumentProcessor:
             analysis.engine_version = ENGINE_VERSION
 
             if existing:
-                # Clear prior child rows for reprocess
                 self.db.query(ExtractedField).filter(
                     ExtractedField.analysis_id == analysis.id
                 ).delete()
@@ -286,7 +307,6 @@ class DocumentProcessor:
                     )
                 )
 
-            # Payment record — always PENDING confirmation
             payment = (
                 self.db.query(Payment)
                 .filter(Payment.document_id == document.id)
@@ -338,35 +358,44 @@ class DocumentProcessor:
 
             document.status = final_status
             document.processed_at = datetime.now(UTC).replace(tzinfo=None)
-            document.error_message = None if final_status != DocumentStatus.FAILED.value else document.error_message
+            document.error_message = (
+                None
+                if final_status != DocumentStatus.FAILED.value
+                else document.error_message
+            )
 
-            job.status = JobStatus.SUCCEEDED.value
-            job.finished_at = datetime.now(UTC).replace(tzinfo=None)
-            job.last_error = None
-            job.locked_by = None
-            job.locked_at = None
+            # CAS finalize — must succeed in this same transaction
+            if not cas_mark_succeeded(self.db, ownership):
+                self.db.rollback()
+                raise OwnershipLostError(
+                    f"CAS finalize failed — lost ownership job={job.id}"
+                )
+
             try:
                 self.db.commit()
             except IntegrityError:
-                # Concurrent analysis insert (uq_analysis_document) — reuse winner
                 self.db.rollback()
+                # Re-apply under ownership: reuse winning analysis, CAS again
                 existing_analysis = (
                     self.db.query(Analysis)
                     .filter(Analysis.document_id == document.id)
                     .first()
                 )
-                reloaded_job = self.db.get(ProcessingJob, job.id)
                 reloaded_doc = self.db.get(Document, document.id)
-                if existing_analysis is None or reloaded_job is None or reloaded_doc is None:
+                if existing_analysis is None or reloaded_doc is None:
                     raise
+                if not verify_ownership_row(self.db, ownership):
+                    raise OwnershipLostError(
+                        f"Lost ownership after IntegrityError job={job.id}"
+                    ) from None
                 if reloaded_doc.status not in terminal_doc:
                     reloaded_doc.status = final_status
                     reloaded_doc.processed_at = datetime.now(UTC).replace(tzinfo=None)
-                reloaded_job.status = JobStatus.SUCCEEDED.value
-                reloaded_job.finished_at = datetime.now(UTC).replace(tzinfo=None)
-                reloaded_job.last_error = None
-                reloaded_job.locked_by = None
-                reloaded_job.locked_at = None
+                if not cas_mark_succeeded(self.db, ownership):
+                    self.db.rollback()
+                    raise OwnershipLostError(
+                        f"CAS finalize failed after IntegrityError job={job.id}"
+                    ) from None
                 self.db.commit()
                 self.db.refresh(existing_analysis)
                 logger.info(
@@ -374,6 +403,8 @@ class DocumentProcessor:
                     document.id,
                 )
                 return existing_analysis
+
+            self.db.expire_all()
             self.db.refresh(analysis)
             logger.info(
                 "Processed document %s → %s (quality=%.2f risk=%.2f)",
@@ -384,24 +415,47 @@ class DocumentProcessor:
             )
             return analysis
 
+        except OwnershipLostError:
+            self.db.rollback()
+            raise
         except Exception as exc:
             logger.exception("Processing failed for document %s", document.id)
             self.db.rollback()
-            # Reload and mark failure / retry
             reloaded_doc = self.db.get(Document, job.document_id)
             reloaded_job = self.db.get(ProcessingJob, job.id)
             if reloaded_doc is None or reloaded_job is None:
                 raise
-            reloaded_job.last_error = str(exc)[:2000]
-            reloaded_job.finished_at = datetime.now(UTC).replace(tzinfo=None)
-            reloaded_job.locked_by = None
-            reloaded_job.locked_at = None
-            if reloaded_job.attempt >= reloaded_job.max_attempts:
-                reloaded_job.status = JobStatus.DEAD.value
+            dead = reloaded_job.attempt >= reloaded_job.max_attempts
+            if not cas_mark_failure(
+                self.db,
+                ownership,
+                dead=dead,
+                last_error=str(exc),
+            ):
+                # Not the owner anymore — do not touch the other worker's lock
+                self.db.rollback()
+                raise OwnershipLostError(
+                    f"Lost ownership while recording failure job={job.id}"
+                ) from exc
+            if dead:
                 reloaded_doc.status = DocumentStatus.FAILED.value
                 reloaded_doc.error_message = str(exc)[:2000]
             else:
-                reloaded_job.status = JobStatus.RETRYING.value
                 reloaded_doc.status = DocumentStatus.QUEUED.value
             self.db.commit()
             raise
+
+    @staticmethod
+    def _require_ownership(job: ProcessingJob, ownership: JobOwnership) -> None:
+        if ownership.job_id != job.id:
+            raise OwnershipLostError("ownership.job_id mismatch")
+        if job.status == JobStatus.SUCCEEDED.value:
+            return
+        if job.status != JobStatus.RUNNING.value:
+            raise OwnershipLostError(
+                f"process requires claimed RUNNING job (got {job.status})"
+            )
+        if job.locked_by != ownership.worker_id:
+            raise OwnershipLostError("locked_by mismatch — claim required")
+        if not job.lease_token or job.lease_token != ownership.lease_token:
+            raise OwnershipLostError("lease_token mismatch — claim required")

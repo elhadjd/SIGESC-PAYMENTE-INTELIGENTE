@@ -44,7 +44,9 @@ def _make_app(db, tenant_id: str, slug: str) -> tuple[Application, str]:
 
 def _process_queued(db_engine, queue):
     import json
+    import uuid
 
+    from app.services.job_claim import try_claim_job
     from sqlalchemy.orm import sessionmaker
 
     Session = sessionmaker(bind=db_engine)
@@ -57,7 +59,16 @@ def _process_queued(db_engine, queue):
         try:
             job = db.get(ProcessingJob, payload["job_id"])
             assert job is not None
-            DocumentProcessor(db, storage=StorageService()).process(job)
+            claim = try_claim_job(
+                db,
+                job.id,
+                f"test-{uuid.uuid4().hex[:8]}",
+                visibility_timeout_seconds=300,
+            )
+            assert claim is not None
+            DocumentProcessor(db, storage=StorageService()).process(
+                claim.job, ownership=claim.ownership
+            )
         finally:
             db.close()
 

@@ -35,6 +35,8 @@ class ProcessingJob(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     max_attempts: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
     locked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     locked_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # Sprint A2.5.2 — unique per successful claim; fences stale owners
+    lease_token: Mapped[str | None] = mapped_column(String(36), nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
