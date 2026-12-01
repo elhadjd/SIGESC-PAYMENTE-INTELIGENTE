@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -15,10 +13,11 @@ from app.models.mixins import new_uuid
 from app.models.processing_job import ProcessingJob
 from app.repositories.document_repo import DocumentRepository
 from app.services.audit import write_audit
-from app.services.file_validation import FileValidationError, validate_upload
+from app.services.file_validation import FileValidationError, validate_upload, validate_upload_path
 from app.services.idempotency import fingerprints_match
 from app.services.queue import DocumentQueue, QueueMessage
 from app.services.storage import StorageService
+from app.services.upload_stream import StreamedUpload
 
 logger = get_logger(__name__)
 
@@ -49,7 +48,8 @@ class DocumentService:
         tenant_id: str,
         application_id: str,
         filename: str,
-        content: bytes,
+        content: bytes | None = None,
+        streamed: StreamedUpload | None = None,
         external_reference: str | None = None,
         idempotency_key: str | None = None,
         expected_amount: str | None = None,
@@ -65,14 +65,16 @@ class DocumentService:
         """
         Accept a document upload.
 
-        Returns (document, created) where created=False for idempotent replay.
-        Raises FileValidationError / IdempotencyConflictError on rejection.
+        Prefer ``streamed`` (Sprint A2.1): staging file + sha256/size from the
+        chunked reader. ``content`` remains for tests / compatibility and is
+        staged atomically without keeping a second full copy beyond the buffer
+        already held by the caller.
 
-        Isolation rules:
-        - Idempotency is scoped to (tenant_id, application_id, idempotency_key).
-        - Document rows are never shared across applications.
-        - Cross-app SHA-256 reuse may set a non-identifying antifraud flag only.
+        Returns (document, created) where created=False for idempotent replay.
         """
+        if streamed is None and content is None:
+            raise ValueError("Either streamed or content is required")
+
         meta = {
             "external_reference": external_reference,
             "expected_amount": expected_amount,
@@ -83,27 +85,53 @@ class DocumentService:
             "expected_date": expected_date,
         }
 
+        # Early idempotency using streamed hash or raw bytes (no finalize yet)
+        content_sha = streamed.sha256 if streamed is not None else None
         if idempotency_key:
             existing = self.repo.find_by_idempotency(tenant_id, application_id, idempotency_key)
             if existing:
-                return self._resolve_idempotent_hit(
-                    existing, content_sha_placeholder=None, content=content, meta=meta
-                )
+                try:
+                    return self._resolve_idempotent_hit(
+                        existing,
+                        content_sha_placeholder=content_sha,
+                        content=content if streamed is None else None,
+                        meta=meta,
+                    )
+                finally:
+                    if streamed is not None:
+                        streamed.cleanup()
 
-        validated = validate_upload(content, filename, settings=self.settings)
+        try:
+            if streamed is not None:
+                validated = validate_upload_path(
+                    streamed.path,
+                    filename,
+                    size_bytes=streamed.size_bytes,
+                    sha256=streamed.sha256,
+                    settings=self.settings,
+                )
+            else:
+                assert content is not None
+                validated = validate_upload(content, filename, settings=self.settings)
+        except Exception:
+            if streamed is not None:
+                streamed.cleanup()
+            raise
 
         if idempotency_key:
-            # Re-check after validation with real content hash (covers race window partially)
             existing = self.repo.find_by_idempotency(tenant_id, application_id, idempotency_key)
             if existing:
-                return self._resolve_idempotent_hit(
-                    existing,
-                    content_sha_placeholder=validated.sha256,
-                    content=None,
-                    meta=meta,
-                )
+                try:
+                    return self._resolve_idempotent_hit(
+                        existing,
+                        content_sha_placeholder=validated.sha256,
+                        content=None,
+                        meta=meta,
+                    )
+                finally:
+                    if streamed is not None:
+                        streamed.cleanup()
 
-        # Antifraud signal only — never reuse another application's row
         hash_seen_elsewhere = self.repo.hash_seen_elsewhere_in_tenant(
             tenant_id=tenant_id,
             sha256=validated.sha256,
@@ -111,9 +139,24 @@ class DocumentService:
         )
 
         document_id = new_uuid()
-        stored_path = await self.storage.save(
-            tenant_id, document_id, validated.extension, validated.content
-        )
+        stored_path: str | None = None
+        try:
+            if streamed is not None:
+                stored_path = await self.storage.finalize_staging(
+                    streamed.staging,
+                    tenant_id=tenant_id,
+                    document_id=document_id,
+                    extension=validated.extension,
+                )
+            else:
+                assert content is not None
+                stored_path = await self.storage.save(
+                    tenant_id, document_id, validated.extension, content
+                )
+        except Exception:
+            if streamed is not None:
+                streamed.cleanup()
+            raise
 
         document = Document(
             id=document_id,
@@ -135,7 +178,6 @@ class DocumentService:
             expected_account=expected_account,
             expected_reference=expected_reference,
             expected_date=expected_date,
-            # Antifraud flag only — no foreign IDs; not stored in error_message
             duplicate_hash_in_tenant=hash_seen_elsewhere,
         )
 
@@ -187,8 +229,6 @@ class DocumentService:
         except IntegrityError:
             self.db.rollback()
             self._cleanup_orphan_file(stored_path)
-            # Only idempotency UNIQUE collisions are expected here — never return
-            # another application's document.
             if idempotency_key:
                 existing = self.repo.find_by_idempotency(
                     tenant_id, application_id, idempotency_key
@@ -229,27 +269,20 @@ class DocumentService:
             )
         return existing, False
 
-    @staticmethod
-    def _cleanup_orphan_file(stored_path: str) -> None:
+    def _cleanup_orphan_file(self, stored_path: str | None) -> None:
+        if not stored_path:
+            return
         try:
-            path = Path(stored_path)
-            if path.is_file():
-                path.unlink()
-                # remove empty parent dirs up to document folder
-                parent = path.parent
-                if parent.is_dir() and not any(parent.iterdir()):
-                    parent.rmdir()
-        except OSError as exc:
-            logger.warning("Failed to cleanup orphan file %s: %s", stored_path, exc)
-
-
-class DocumentIntakeError(Exception):
-    pass
+            self.storage.cleanup_path(stored_path)
+        except Exception as exc:  # noqa: BLE001 — never mask original failure
+            logger.warning(
+                "orphan_cleanup_failed error_type=%s",
+                type(exc).__name__,
+            )
 
 
 __all__ = [
     "DocumentService",
-    "DocumentIntakeError",
     "FileValidationError",
     "IdempotencyConflictError",
 ]
