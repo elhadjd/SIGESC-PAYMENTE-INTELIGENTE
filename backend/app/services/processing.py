@@ -49,13 +49,46 @@ class DocumentProcessor:
         if document is None:
             raise ValueError(f"Document {job.document_id} not found")
 
-        # Idempotency: reuse existing analysis
+        # Idempotency (Sprint A2.3): duplicate Redis publishes must not re-analyse
+        # or regress terminal document states. UniqueConstraint(document_id) on
+        # analyses is the DB backstop.
         existing = (
             self.db.query(Analysis).filter(Analysis.document_id == document.id).first()
         )
-        if existing and document.status == DocumentStatus.COMPLETED.value:
-            logger.info("Skipping already completed document %s", document.id)
+        terminal_doc = {
+            DocumentStatus.COMPLETED.value,
+            DocumentStatus.MANUAL_REVIEW.value,
+            DocumentStatus.FAILED.value,
+        }
+        if job.status == JobStatus.SUCCEEDED.value:
+            logger.info("Skipping already succeeded job %s", job.id)
+            if existing:
+                return existing
+            raise ValueError(f"Job {job.id} succeeded without analysis")
+
+        if document.status in terminal_doc and existing is not None:
+            logger.info(
+                "Skipping terminal document %s status=%s (duplicate delivery)",
+                document.id,
+                document.status,
+            )
+            if job.status != JobStatus.SUCCEEDED.value:
+                job.status = JobStatus.SUCCEEDED.value
+                job.finished_at = datetime.now(UTC).replace(tzinfo=None)
+                self.db.commit()
             return existing
+
+        if document.status in terminal_doc and existing is None:
+            # Terminal without analysis — do not regress to PROCESSING
+            logger.warning(
+                "Terminal document %s without analysis — not reprocessing",
+                document.id,
+            )
+            job.status = JobStatus.SUCCEEDED.value
+            job.finished_at = datetime.now(UTC).replace(tzinfo=None)
+            self.db.commit()
+            # Fabricate is not allowed; raise so worker acks without requeue
+            raise ValueError(f"Document {document.id} terminal without analysis")
 
         job.status = JobStatus.RUNNING.value
         job.attempt += 1

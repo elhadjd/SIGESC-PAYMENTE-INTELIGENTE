@@ -443,7 +443,10 @@ def test_mysql_unique_idempotency_constraint_enforced(mysql_env):
         db.close()
 
 
-def test_mysql_failed_transaction_no_orphan_row(mysql_env, monkeypatch):
+def test_mysql_redis_down_keeps_outbox_not_orphan(mysql_env, monkeypatch):
+    """Sprint A2.3: Redis failure after commit keeps Document + PENDING outbox."""
+    from app.models.outbox import OutboxEvent, OutboxStatus
+
     Session = mysql_env["Session"]
     queue = mysql_env["queue"]
     tenant_id = mysql_env["tenant_id"]
@@ -451,18 +454,20 @@ def test_mysql_failed_transaction_no_orphan_row(mysql_env, monkeypatch):
     pdf = make_synthetic_pdf("orphan prevention")
 
     monkeypatch.setattr(
-        queue, "enqueue", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("redis down"))
+        queue,
+        "enqueue_with_id",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("redis down")),
     )
 
-    with pytest.raises(RuntimeError, match="redis down"):
-        _accept_with_session(
-            Session,
-            queue,
-            tenant_id=tenant_id,
-            application_id=app_id,
-            content=pdf,
-            idempotency_key="orphan-key",
-        )
+    doc, created = _accept_with_session(
+        Session,
+        queue,
+        tenant_id=tenant_id,
+        application_id=app_id,
+        content=pdf,
+        idempotency_key="orphan-key",
+    )
+    assert created
 
     db = Session()
     try:
@@ -475,6 +480,8 @@ def test_mysql_failed_transaction_no_orphan_row(mysql_env, monkeypatch):
             )
             .count()
         )
-        assert count == 0
+        assert count == 1
+        event = db.query(OutboxEvent).filter(OutboxEvent.document_id == doc.id).one()
+        assert event.status in {OutboxStatus.PENDING, OutboxStatus.PUBLISHING}
     finally:
         db.close()

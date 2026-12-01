@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -9,13 +11,15 @@ from app.config import get_settings
 from app.core.logging import get_logger
 from app.models.document import Document
 from app.models.enums import DocumentStatus, JobStatus
-from app.models.mixins import new_uuid
+from app.models.mixins import new_uuid, utcnow
+from app.models.outbox import OutboxEvent, OutboxEventType, OutboxStatus
 from app.models.processing_job import ProcessingJob
 from app.repositories.document_repo import DocumentRepository
 from app.services.audit import write_audit
 from app.services.file_validation import FileValidationError, validate_upload, validate_upload_path
 from app.services.idempotency import fingerprints_match
-from app.services.queue import DocumentQueue, QueueMessage
+from app.services.outbox_dispatcher import OutboxDispatcher
+from app.services.queue import DocumentQueue
 from app.services.storage import StorageService
 from app.services.upload_stream import StreamedUpload
 
@@ -194,17 +198,29 @@ class DocumentService:
             self.db.add(job)
             self.db.flush()
 
-            message_id = self.queue.enqueue(
-                QueueMessage(
-                    job_id=job.id,
-                    document_id=document.id,
-                    tenant_id=tenant_id,
-                    attempt=0,
-                )
-            )
-            job.queue_message_id = message_id
+            # Same MySQL transaction: Document + Job + Outbox (no Redis yet)
             document.status = DocumentStatus.QUEUED.value
             job.status = JobStatus.PENDING.value
+            outbox = OutboxEvent(
+                tenant_id=tenant_id,
+                application_id=application_id,
+                document_id=document_id,
+                job_id=job.id,
+                event_type=OutboxEventType.DOCUMENT_PROCESS,
+                payload_json=json.dumps(
+                    {
+                        "job_id": job.id,
+                        "document_id": document_id,
+                        "tenant_id": tenant_id,
+                        "attempt": 0,
+                    }
+                ),
+                status=OutboxStatus.PENDING,
+                attempts=0,
+                max_attempts=self.settings.outbox_max_attempts,
+                next_attempt_at=utcnow(),
+            )
+            self.db.add(outbox)
 
             write_audit(
                 self.db,
@@ -225,9 +241,22 @@ class DocumentService:
             )
             self.db.commit()
             self.db.refresh(document)
+            self.db.refresh(outbox)
             # Marker used by storage reconciler to distinguish finalized docs
             if stored_path:
                 self.storage.mark_document_complete(stored_path)
+
+            # Best-effort immediate publish; failures leave PENDING for dispatcher
+            try:
+                OutboxDispatcher(self.db, queue=self.queue, settings=self.settings).publish_event_id(
+                    outbox.id
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "outbox_immediate_publish_deferred error_type=%s",
+                    type(exc).__name__,
+                )
+
             return document, True
         except IntegrityError:
             self.db.rollback()
